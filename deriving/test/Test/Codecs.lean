@@ -43,12 +43,12 @@ deriving ToJson, FromJson, LawfulJson, WireJson, BEq, Repr
 inductive Tree where
   | leaf (value : Nat)
   | node (children : Array Tree)
-deriving ToJson, FromJson, WireJson, BEq, Repr
+deriving ToJson, FromJson, LawfulJson, WireJson, BEq, Repr
 
 /-- Recursion through `List` and `Option`, the other two shapes the handler generates. -/
 inductive Chain where
   | link (label : String) (next : Option Chain) (branches : List Chain)
-deriving ToJson, FromJson, WireJson, BEq, Repr
+deriving ToJson, FromJson, LawfulJson, WireJson, BEq, Repr
 
 @[json_deny_unknown_fields]
 structure Closed where
@@ -104,11 +104,26 @@ deriving ToJson, FromJson, LawfulJson, WireJson
 example : LawfulJson (Box (Option Shape)) := inferInstance
 example : WireJson (Array (Box Person)) := inferInstance
 
+mutual
+inductive Forest where
+  | trees (ts : List Grove)
+inductive Grove where
+  | forest (f : Forest)
+end
+
 /--
-error: cannot derive a proof about Test.Codecs.Tree's JSON codec, which is recursive. Write the instance by hand.
+error: cannot derive a proof about Test.Codecs.Forest's JSON codec: it is defined mutually or indexed. Write the instance by hand.
 -/
 #guard_msgs in
-deriving instance LawfulJson for Tree
+deriving instance LawfulJson for Forest
+
+/--
+error: cannot derive a proof about Test.Codecs.Branch's JSON codec, which is a recursive structure. Write the instance by hand.
+-/
+#guard_msgs in
+structure Branch where
+  kids : Array Branch
+deriving LawfulJson
 
 /--
 error: cannot derive a proof about Test.Codecs.Unencoded's JSON codec: derive Json.ToJson for it with this package first, in the same `deriving` clause or before it
@@ -125,20 +140,46 @@ inductive Expr where
   | neg (e : Expr)
   | named (x : Json) (body : Expr)
   | unit
-deriving ToJson, WireJson
+deriving ToJson, FromJson, LawfulJson, WireJson
 
 /-- Recursion under a parameter. -/
 inductive Rose (α : Type) where
   | node (v : α) (kids : List (Rose α))
-deriving ToJson, WireJson
+deriving ToJson, FromJson, LawfulJson, WireJson
 
 /-- Two `Option`s of the type in one constructor, whose encoder has an equation per combination. -/
 inductive Two where
   | pair (l : Option Two) (r : Option Two) (n : Nat)
   | stop
-deriving ToJson, WireJson
+deriving ToJson, FromJson, LawfulJson, WireJson
+
+/-- A recursive decoder that refuses unknown fields. -/
+@[json_deny_unknown_fields]
+inductive ClosedTree where
+  | node (kids : Array ClosedTree) (n : Nat)
+deriving ToJson, FromJson, LawfulJson, WireJson
 
 example : WireJson (Rose (Option Expr)) := inferInstance
+example : LawfulJson (Rose (Option Expr)) := inferInstance
+
+/--
+A chain written as text and read back is the chain it was, for any chain whose numbers fit the
+reading's limits. A recursive type's decoder is bounded by a count, which the instance seeds from
+the depth of its input; this is where that bound is shown to be enough, through every shape of
+recursion the handler generates, with nothing proved about the type by hand.
+
+`c` is any `Chain`, and `hl` and `hw` say it is admitted by the derived `Valid`s, which for this
+type ask nothing beyond each label being admitted, and that holds of every `String`; both are
+inductive predicates, so a proof of either follows the shape of `c`. `hdig` and `hdepth` are the
+default configuration's limits, as `fromJson?_parse_compress` states them. The conclusion is that
+the parse succeeds and decoding what it returns gives `c` back.
+-/
+theorem chain_parse_compress (c : Chain) (hl : LawfulJson.Valid c) (hw : WireJson.Valid c)
+    (hdig : Spec.NumbersFit 1000 (compress (toJson c)).toList)
+    (hdepth : depth (toJson c) ≤ 1024) :
+    ∃ j, parse (compress (toJson c)) = .ok j ∧ fromJson? j = .ok c :=
+  fromJson?_parse_compress hl hw (fun k hk => by cases hk; exact hdig)
+    (fun limit hl => by cases hl; exact hdepth)
 
 /--
 Any tree whose numbers fit the default limits is printed as text the default parser reads back as

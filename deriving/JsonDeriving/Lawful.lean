@@ -21,9 +21,7 @@ derived for the same type, so they have to come after `ToJson` and `FromJson`.
 
 A proof is generated for the code generated, not searched for: it unfolds the encoder and decoder
 by name and takes one step per field, using the lemmas in `Json.Derived`. Each field's own law is
-an instance argument, so `Valid` is the conjunction of the fields' `Valid`. A recursive type gets
-`WireJson` but not `LawfulJson`, the decoder's count of how deep to go being more than this handler
-proves anything about.
+an instance argument, so `Valid` is the conjunction of the fields' `Valid`.
 -/
 
 private inductive Shape where
@@ -143,13 +141,13 @@ private meta def requireCodec (declName cls : Name) : TermElabM Name := do
     throwError "cannot derive a proof about {declName}'s JSON codec: derive {cls} for it with \
 this package first, in the same `deriving` clause or before it"
 
-private meta def checkDerivable (indVal : InductiveVal) (allowRec : Bool := false) : TermElabM Unit := do
+private meta def checkDerivable (indVal : InductiveVal) : TermElabM Unit := do
   if indVal.all.length != 1 || indVal.numIndices != 0 then
     throwError "cannot derive a proof about {indVal.name}'s JSON codec: it is defined mutually or \
 indexed. Write the instance by hand."
-  if indVal.isRec && (!allowRec || isStructure (← getEnv) indVal.name) then
-    throwError "cannot derive a proof about {indVal.name}'s JSON codec, which is recursive. Write \
-the instance by hand."
+  if indVal.isRec && isStructure (← getEnv) indVal.name then
+    throwError "cannot derive a proof about {indVal.name}'s JSON codec, which is a \
+recursive structure. Write the instance by hand."
 
 /-! ## `LawfulJson` -/
 
@@ -185,9 +183,10 @@ private meta def lawfulStructProof (indName : Name) (strict : Bool) (toAux fromA
   tacs := tacs.push (← `(tactic| all_goals rfl))
   `(fun $x $h => by $[$tacs]*)
 
-private meta def lawfulCtorTactics (strict : Bool) (toAux fromAux : Ident) (c : Ctor)
+/-- What finishes a constructor's case, given each field's round trip and what to unfold. -/
+private meta def lawfulCtorTactics (strict : Bool) (unfold : Array Term) (c : Ctor)
     (es : Array Ident) : TermElabM (Array (TSyntax `tactic)) := do
-  let base : Array Term := #[fromAux, toAux, ← `(_root_.Json.mkObj), ← `(_root_.Json.getTag?),
+  let base : Array Term := unfold ++ #[← `(_root_.Json.mkObj), ← `(_root_.Json.getTag?),
     ← `(_root_.Json.payload?), ← `(Except.bind)]
   let decoded : Array Term := #[← `(_root_.Json.DecodeError.at?), ← `(Except.mapError),
     ← `(_root_.Json.DecodeError.both)] ++ es.map (⟨·.raw⟩)
@@ -196,8 +195,8 @@ private meta def lawfulCtorTactics (strict : Bool) (toAux fromAux : Ident) (c : 
     `(tactic| simp [$args,*])
   match c.shape with
   | .nullary =>
-    return #[← `(tactic| ($(← simpWith #[fromAux, toAux, ← `(_root_.Json.getTag?),
-      ← `(_root_.Json.tagOnly?)]) <;> rfl))]
+    return #[← `(tactic| ($(← simpWith (unfold ++ #[← `(_root_.Json.getTag?),
+      ← `(_root_.Json.tagOnly?)])) <;> rfl))]
   | .single => return #[← `(tactic| ($(← simpWith (base ++ decoded)) <;> rfl))]
   | .positional =>
     let extra : Array Term := #[← `(_root_.Json.positional?), ← `(_root_.Json.element?)]
@@ -205,7 +204,7 @@ private meta def lawfulCtorTactics (strict : Bool) (toAux fromAux : Ident) (c : 
   | .named _ =>
     let mut rws : Array Term := #[]
     for e in es do
-      rws := rws.push (← `(_root_.Json.Derived.field?_req $e $(← findLastLemmas)))
+      rws := rws.push (← `(_root_.Json.Derived.field?_of $e $(← findLastLemmas)))
     if strict then
       rws := rws.push (← `(_root_.Json.Derived.onlyFields?_of_names (by simp)))
     return #[← simpWith (base.push (← `(_root_.Json.getObj?))), ← `(tactic| rw [$[$rws:term],*]),
@@ -222,28 +221,9 @@ private meta def lawfulInductProof (indVal : InductiveVal) (strict : Bool) (toAu
     for ((a, hi), e) in (c.fields.zip hs).zip es do
       tacs := tacs.push (← `(tactic| have $e:ident := _root_.Json.LawfulJson.fromJson?_toJson $a $hi))
     tacs := tacs.push (← `(tactic| show $fromAux ($toAux _) = _))
-    tacs := tacs ++ (← lawfulCtorTactics strict toAux fromAux c es)
+    tacs := tacs ++ (← lawfulCtorTactics strict #[fromAux, toAux] c es)
     `(matchAltExpr| | $(← ctorPattern indVal c), $h:ident => by $[$tacs]*)
   `(fun $x $h => match $x:ident, $h:ident with $alts:matchAlt*)
-
-private meta def mkLawfulCmd (declName : Name) : TermElabM Command := do
-  let indVal ← getConstInfoInduct declName
-  checkDerivable indVal
-  let toAux := mkCIdent (← requireCodec declName ``_root_.Json.ToJson)
-  let fromAux := mkCIdent (← requireCodec declName ``_root_.Json.FromJson)
-  let strict := denyUnknownFieldsAttr.hasTag (← getEnv) declName
-  let argNames ← mkInductArgNames indVal
-  let binders ← instBinders indVal argNames
-    #[``_root_.Json.ToJson, ``_root_.Json.FromJson, ``_root_.Json.LawfulJson]
-  let type ← `(_root_.Json.LawfulJson $(← mkInductiveApp indVal argNames))
-  let x := mkIdent (← mkFreshUserName `x)
-  let valid ← validFor ``_root_.Json.LawfulJson indVal x
-  let proof ←
-    if isStructure (← getEnv) declName then lawfulStructProof declName strict toAux fromAux
-    else lawfulInductProof indVal strict toAux fromAux
-  `(set_option linter.unusedSimpArgs false in
-    instance $binders:bracketedBinder* : $type :=
-      { Valid := fun $x => $valid, fromJson?_toJson := $proof })
 
 /-! ## `WireJson` -/
 
@@ -322,17 +302,34 @@ the encoder's equations split on a field holding an `Option` of the type, and so
 -/
 
 /-- `∀ {a₁ … aₙ}, h₁ → … → hₙ → V (C a₁ … aₙ)`, the predicate's constructor for `c`. -/
-private meta def validCtor (V : Ident) (params : Array Ident) (c : Ctor) :
+private meta def validCtor (cls : Name) (V : Ident) (params : Array Ident) (c : Ctor) :
     TermElabM (TSyntax ``Lean.Parser.Command.ctor) := do
   let hyps ← (c.fields.zip c.kinds).mapM fun (a, kind) => do
     match kind with
-    | .plain => `(_root_.Json.WireJson.Valid $a)
+    | .plain => `($(mkCIdent (cls ++ `Valid)) $a)
     | .self => `($V $a)
     | _ => `(∀ c ∈ $a, $V c)
   let concl ← `($V (@$(mkCIdent c.name):ident $params* $(c.fields)*))
   let body ← hyps.foldrM (init := concl) fun hyp acc => `($hyp → $acc)
   let type ← if c.fields.isEmpty then pure body else `(∀ {$(c.fields)*}, $body)
   `(Lean.Parser.Command.ctor| | $(mkIdent (Name.mkSimple c.name.getString!)):ident : $type)
+
+/--
+The predicate `T.<cls>Valid` and a reference to it: plain fields by `cls`'s own `Valid`, fields
+holding the type by the predicate.
+-/
+private meta def mkValidCmd (indVal : InductiveVal) (argNames : Array Name)
+    (binders : Array (TSyntax ``bracketedBinder)) (cls : Name) (ctors : Array Ctor) :
+    TermElabM (Command × Ident) := do
+  let type ← mkInductiveApp indVal argNames
+  let validName := indVal.name ++ Name.mkSimple (cls.getString! ++ "Valid")
+  -- Declared from the root, since the type may sit in another namespace than the command; inside
+  -- the declaration it is a local, found by its full name and not through `_root_`.
+  let decl := mkIdent (`_root_ ++ validName)
+  let validCtors ← ctors.mapM (validCtor cls (mkIdent validName) (argNames.map mkIdent))
+  let cmd ← `(inductive $decl:ident $binders:bracketedBinder* : $type → Prop
+    $validCtors:ctor*)
+  return (cmd, mkCIdent validName)
 
 /-- A field's law, from its own instance or, where it holds the type, from the induction. -/
 private meta def recFact (canonical : Bool) (a hi : Ident) (ih : Option Ident) (kind : Kind) :
@@ -380,16 +377,9 @@ private meta def mkWireRecCmds (indVal : InductiveVal) (toAux : Ident) :
   let argNames ← mkInductArgNames indVal
   let binders ← instBinders indVal argNames #[``_root_.Json.ToJson, ``_root_.Json.WireJson]
   let type ← mkInductiveApp indVal argNames
-  let validName := indVal.name ++ `WireJsonValid
-  -- Declared from the root, since the type may sit in another namespace than the command; inside
-  -- the declaration it is a local, found by its full name and not through `_root_`.
-  let decl := mkIdent (`_root_ ++ validName)
-  let V := mkCIdent validName
   let ctors ← ctorsOf indVal
-  let validCtors ← ctors.mapM (validCtor (mkIdent validName) (argNames.map mkIdent))
+  let (validCmd, V) ← mkValidCmd indVal argNames binders ``_root_.Json.WireJson ctors
   let x := mkIdent (← mkFreshUserName `x)
-  let validCmd ← `(inductive $decl:ident $binders:bracketedBinder* : $type → Prop
-    $validCtors:ctor*)
   let instCmd ← `(instance $binders:bracketedBinder* : _root_.Json.WireJson $type :=
       { Valid := fun $x => $V $x
         canonicalNumbers_toJson := $(← wireRecProof V ctors true toAux)
@@ -398,7 +388,7 @@ private meta def mkWireRecCmds (indVal : InductiveVal) (toAux : Ident) :
 
 private meta def mkWireCmds (declName : Name) : TermElabM (Array Command) := do
   let indVal ← getConstInfoInduct declName
-  checkDerivable indVal (allowRec := true)
+  checkDerivable indVal
   let toAux := mkCIdent (← requireCodec declName ``_root_.Json.ToJson)
   if indVal.isRec then return ← mkWireRecCmds indVal toAux
   let argNames ← mkInductArgNames indVal
@@ -417,9 +407,133 @@ private meta def mkWireCmds (declName : Name) : TermElabM (Array Command) := do
         canonicalNumbers_toJson := $canonicalProof
         uniqueKeys_toJson := $uniqueProof })]
 
+/-! ### `LawfulJson` for a recursive type
+
+The decoder takes a count, which the instance seeds with the depth of what it is given, and each
+level of the type costs one from the count and at least one level of the encoding. So the proof is
+that any count above the encoding's depth suffices, by induction on `Valid`; the depth bound each
+field needs is read off its constructor's encoding by `simp` and `omega`.
+-/
+
+private meta def depthBound (hn : Ident) (extra : Array Ident) : TermElabM (TSyntax `tactic) :=
+  `(tactic| (simp [_root_.Json.depth, _root_.Json.depthFields, _root_.Json.depthList,
+      _root_.Json.mkObj] at $hn:ident $[$extra:ident]* ⊢; omega))
+
+/-- `e`, the round trip of one field, read back with the count `m` left after this level. -/
+private meta def recRoundTrip (toAux fromAux hne m hn e a hi : Ident) (ih : Option Ident)
+    (v : Option Ident) (kind : Kind) : TermElabM (TSyntax `tactic) := do
+  let some ih := ih | `(tactic| have $e:ident := _root_.Json.LawfulJson.fromJson?_toJson $a $hi)
+  let hd := mkIdent (← mkFreshUserName `hd)
+  match kind with
+  | .self => `(tactic| have $e:ident := $ih $m $(← `(by $(← depthBound hn #[]):tactic)))
+  | .array =>
+    `(tactic| have $e:ident := _root_.Json.Derived.arrayOf?_map (d := $fromAux $m) (f := $toAux)
+        fun c hc => $ih c hc $m (by
+          have $hd:ident := _root_.Json.depth_arr_lt (Array.mem_map_of_mem (f := $toAux) hc)
+          $(← depthBound hn #[hd]):tactic))
+  | .list =>
+    `(tactic| have $e:ident := _root_.Json.Derived.listOf?_map (d := $fromAux $m) (f := $toAux)
+        fun c hc => $ih c hc $m (by
+          have $hd:ident := _root_.Json.depth_arr_lt (elems := (List.map $toAux $a).toArray)
+            (j := $toAux c) (by simpa using List.mem_map_of_mem (f := $toAux) hc)
+          $(← depthBound hn #[hd]):tactic))
+  | _ =>
+    -- After the case split, `v` names the payload of `some`; under `none` it is not in scope, and
+    -- the first alternative fails to elaborate.
+    let some v := v | throwError "an `Option` field reached the proof without its case split"
+    `(tactic| first
+      | have $e:ident := _root_.Json.Derived.optionOf?_some (d := $fromAux $m) ($hne $v)
+          ($ih $v rfl $m $(← `(by $(← depthBound hn #[]):tactic)))
+      | have $e:ident : _root_.Json.optionOf? ($fromAux $m) _root_.Json.null = .ok none := rfl)
+
+private meta def lawfulRecCase (strict : Bool) (toAux fromAux hne : Ident) (c : Ctor) :
+    TermElabM (TSyntax `tactic) := do
+  let hs ← freshIdents `h c.fields.size
+  let es ← freshIdents `e c.fields.size
+  let n := mkIdent (← mkFreshUserName `n)
+  let m := mkIdent (← mkFreshUserName `m)
+  let hn := mkIdent (← mkFreshUserName `hn)
+  let mut ihs : Array (Option Ident) := #[]
+  let mut vs : Array (Option Ident) := #[]
+  for kind in c.kinds do
+    let ih ← mkFreshUserName `ih
+    let v ← mkFreshUserName `v
+    ihs := ihs.push (if kind matches .plain then none else some (mkIdent ih))
+    vs := vs.push (if kind matches .option then some (mkIdent v) else none)
+  let mut splits : Array (TSyntax `tactic) := #[]
+  for (a, v) in c.fields.zip vs do
+    if let some v := v then
+      splits := splits.push (← `(tactic| all_goals rcases $a:ident with _ | $v:ident))
+  let mut body : Array (TSyntax `tactic) := #[← `(tactic| rw [$toAux:ident] at $hn:ident ⊢)]
+  for (((a, hi), e), ((ih, v), kind)) in ((c.fields.zip hs).zip es).zip ((ihs.zip vs).zip c.kinds) do
+    body := body.push (← recRoundTrip toAux fromAux hne m hn e a hi ih v kind)
+  body := body ++ (← lawfulCtorTactics strict #[fromAux] c es)
+  let names ← (c.fields ++ hs ++ ihs.filterMap id).mapM fun i => `(Lean.binderIdent| $i:ident)
+  let level ← `(tactic| all_goals
+      intro $n:ident $hn:ident
+      cases $n:ident with
+      | zero => exact absurd $hn:ident (Nat.not_lt_zero _)
+      | succ $m:ident => $[$body]*)
+  `(tactic| next $[$names]* => $[$(splits.push level)]*)
+
+private meta def mkLawfulRecCmds (indVal : InductiveVal) (strict : Bool) (toAuxName : Name)
+    (fromAux : Ident) : TermElabM (Array Command) := do
+  let toAux := mkCIdent toAuxName
+  let argNames ← mkInductArgNames indVal
+  let binders ← instBinders indVal argNames
+    #[``_root_.Json.ToJson, ``_root_.Json.FromJson, ``_root_.Json.LawfulJson]
+  let type ← mkInductiveApp indVal argNames
+  let ctors ← ctorsOf indVal
+  let (validCmd, V) ← mkValidCmd indVal argNames binders ``_root_.Json.LawfulJson ctors
+  let x := mkIdent (← mkFreshUserName `x)
+  let h := mkIdent (← mkFreshUserName `h)
+  let hne := mkIdent (← mkFreshUserName `hne)
+  let key := mkIdent (← mkFreshUserName `key)
+  let cases ← ctors.mapM (lawfulRecCase strict toAux fromAux hne)
+  let eqDef := mkIdent (`_root_ ++ toAuxName ++ `eq_def)
+  -- Every derived encoding is a string or an object, so `some` is never written as `null`.
+  let neNull : Array (TSyntax `tactic) ←
+    if ctors.any (·.kinds.any (· matches .option)) then
+      (#[·]) <$> `(tactic| have $hne:ident : ∀ v, $toAux v ≠ _root_.Json.null := by
+          intro v
+          rw [$eqDef:ident]
+          split <;> simp [_root_.Json.mkObj])
+    else pure #[]
+  let keyTacs := neNull.push (← `(tactic| induction $h:ident)) ++ cases
+  let proof ← `(fun $x ($h : $V $x) => by
+      show $fromAux (_root_.Json.depth ($toAux $x) + 1) ($toAux $x) = _
+      have $key:ident : ∀ n, _root_.Json.depth ($toAux $x) < n → $fromAux n ($toAux $x) = .ok $x := by
+        $[$keyTacs]*
+      exact $key:ident _ (Nat.lt_succ_self _))
+  let instCmd ← `(set_option linter.unusedSimpArgs false in
+    instance $binders:bracketedBinder* : _root_.Json.LawfulJson $type :=
+      { Valid := fun $x => $V $x, fromJson?_toJson := $proof })
+  return #[validCmd, instCmd]
+
+private meta def mkLawfulCmds (declName : Name) : TermElabM (Array Command) := do
+  let indVal ← getConstInfoInduct declName
+  checkDerivable indVal
+  let toAuxName ← requireCodec declName ``_root_.Json.ToJson
+  let toAux := mkCIdent toAuxName
+  let fromAux := mkCIdent (← requireCodec declName ``_root_.Json.FromJson)
+  let strict := denyUnknownFieldsAttr.hasTag (← getEnv) declName
+  if indVal.isRec then return ← mkLawfulRecCmds indVal strict toAuxName fromAux
+  let argNames ← mkInductArgNames indVal
+  let binders ← instBinders indVal argNames
+    #[``_root_.Json.ToJson, ``_root_.Json.FromJson, ``_root_.Json.LawfulJson]
+  let type ← `(_root_.Json.LawfulJson $(← mkInductiveApp indVal argNames))
+  let x := mkIdent (← mkFreshUserName `x)
+  let valid ← validFor ``_root_.Json.LawfulJson indVal x
+  let proof ←
+    if isStructure (← getEnv) declName then lawfulStructProof declName strict toAux fromAux
+    else lawfulInductProof indVal strict toAux fromAux
+  return #[← `(set_option linter.unusedSimpArgs false in
+    instance $binders:bracketedBinder* : $type :=
+      { Valid := fun $x => $valid, fromJson?_toJson := $proof })]
+
 meta def lawfulJsonHandler (declNames : Array Name) : CommandElabM Bool := do
   if declNames.size == 1 && (← isInductive declNames[0]!) then
-    elabCommand (← liftTermElabM <| mkLawfulCmd declNames[0]!)
+    (← liftTermElabM <| mkLawfulCmds declNames[0]!).forM elabCommand
     return true
   else
     return false

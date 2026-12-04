@@ -428,6 +428,60 @@ theorem field?_opt {α : Type u} [ToJson α] [FromJson α] {fs : Array (String �
     rfl
 
 /--
+A field holding a given value is decoded as whatever the decoder makes of that value. It is
+`field?_req` for any decoder, which a recursive type needs: its fields of its own type are read by
+the function being defined, with what is left of its count, and not through an instance.
+
+`hf` says the last field named `k` in `fs` is `v`, and `e` that `d` decodes `v` as `a`. The
+conclusion is that `field?` decodes `a`, with no error from the path it adds.
+-/
+theorem field?_of {α : Type u} {d : Json → Except DecodeError α} {fs : Array (String × Json)}
+    {k : String} {v : Json} {a : α} (e : d v = .ok a) (hf : findLast? fs k = some v) :
+    field? d fs k = .ok a := by
+  simp [field?, hf, DecodeError.at?, e, Except.mapError]
+
+/--
+An array encoded element by element is decoded back, when the decoder undoes the encoder on each
+element. It is the step for a field holding an array of a recursive type.
+
+`f` is the element encoder, `d` the element decoder, and `h` says `d` undoes `f` on every element
+of `xs`. The conclusion is that `arrayOf? d` reads `arr (xs.map f)`, the form the encoder writes,
+as `xs` itself.
+-/
+theorem arrayOf?_map {α : Type u} {d : Json → Except DecodeError α} {f : α → Json} {xs : Array α}
+    (h : ∀ x ∈ xs, d (f x) = .ok x) : arrayOf? d (arr (xs.map f)) = .ok xs :=
+  DecodeError.each_map h
+
+/--
+A list encoded element by element is decoded back, when the decoder undoes the encoder on each
+element. It is the step for a field holding a list of a recursive type.
+
+`h` says `d` undoes `f` on every element of `l`. The conclusion is that `listOf? d` reads
+`arr (l.map f).toArray`, the form the encoder writes, as `l` itself.
+-/
+theorem listOf?_map {α : Type u} {d : Json → Except DecodeError α} {f : α → Json} {l : List α}
+    (h : ∀ x ∈ l, d (f x) = .ok x) : listOf? d (arr (l.map f).toArray) = .ok l := by
+  unfold listOf? arrayOf?
+  simp only [← List.map_toArray]
+  rw [DecodeError.each_map (fun x hx => h x (by simpa using hx))]
+  rfl
+
+/--
+A value that is not `null` is decoded as an optional value by decoding it as the value itself. It
+is the step for a field holding `some` of a recursive type, whose encoding is never `null`.
+
+`hne` keeps `optionOf?` out of its `none` branch, and `h` says `d` reads `j` as `a`. The conclusion
+is `some a`.
+-/
+theorem optionOf?_some {α : Type u} {d : Json → Except DecodeError α} {j : Json} {a : α}
+    (hne : j ≠ null) (h : d j = .ok a) : optionOf? d j = .ok (some a) := by
+  unfold optionOf?
+  split
+  · contradiction
+  · simp [h]
+    rfl
+
+/--
 A decoder refusing unknown fields accepts an object whose names it knows. It is the step a derived
 proof takes for a type marked `@[json_deny_unknown_fields]`, whose decoder checks the names its
 encoder wrote.

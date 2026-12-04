@@ -8,7 +8,7 @@
 * Breaking: `option_some_roundTrip`, `prod_roundTrip`, `array_roundTrip` and `list_roundTrip` ask only that the values they hold round trip, not every value of the type.
 * `@[json_deny_unknown_fields]` makes a derived decoder refuse a field its type does not have.
 * `LawfulJson` and `WireJson` classes for codec round trips, with instances for the core types and the trip through text for any type that has both.
-* `deriving LawfulJson, WireJson` proves the laws of a derived codec, `WireJson` alone for a recursive type.
+* `deriving LawfulJson, WireJson` proves the laws of a derived codec, recursive types included.
 * Theorems characterising `maxNumberDigits` exactly: completeness and the round trip hold under the limit for text whose numbers fit it, and nothing accepted breaks it.
 
 ## [0.4.0] - 2026-11-23

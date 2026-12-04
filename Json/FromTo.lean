@@ -47,13 +47,16 @@ defining, so it cannot go through an instance. These take the element's decoder 
 and the instances for containers are them applied to `fromJson?`.
 -/
 
+@[specialize]
 def arrayOf? (decode : Json → Except DecodeError α) : Json → Except DecodeError (Array α)
   | arr elems => DecodeError.each decode elems
   | _ => .error (.wrongType "an array")
 
+@[specialize]
 def listOf? (decode : Json → Except DecodeError α) (j : Json) : Except DecodeError (List α) :=
   Array.toList <$> arrayOf? decode j
 
+@[specialize]
 def optionOf? (decode : Json → Except DecodeError α) : Json → Except DecodeError (Option α)
   | null => .ok none
   | j => some <$> decode j
@@ -231,6 +234,7 @@ The field named `name` among `fields`, decoded, with any problem reported under 
 missing field is decoded from `null` instead, which is how an `Option` reads an absent field as
 `none`; where `null` will not do either, the field is reported missing, not as a wrong `null`.
 -/
+@[inline]
 def field? (decode : Json → Except DecodeError α) (fields : Array (String × Json))
     (name : String) : Except DecodeError α :=
   match findLast? fields name with
@@ -300,6 +304,7 @@ def positional? (n : Nat) : Json → Except DecodeError (Array Json)
   | _ => .error (.wrongType s!"an array of {n} elements")
 
 /-- The field at position `i`, decoded, with any problem reported under its index. -/
+@[inline]
 def element? (decode : Json → Except DecodeError α) (elems : Array Json) (i : Nat) :
     Except DecodeError α :=
   match elems[i]? with

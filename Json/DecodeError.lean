@@ -130,6 +130,7 @@ instance : ToString DecodeError where
 A step into a value, applied to whatever went wrong there. Containers call this on what they
 decode inside them, which is how a path is built from the inside out.
 -/
+@[inline]
 def at? {α : Type u} (s : Step) (r : Except DecodeError α) : Except DecodeError α :=
   r.mapError (under s)
 
@@ -137,6 +138,7 @@ def at? {α : Type u} (s : Step) (r : Except DecodeError α) : Except DecodeErro
 Folds a result into an accumulated one. Unlike `bind` it looks at both whatever happened, so a
 failure in one place does not hide a failure in another.
 -/
+@[inline]
 def accumulate {α : Type u} {β : Type v} (acc : Except DecodeError β) (r : Except DecodeError α)
     (add : β → α → β) : Except DecodeError β :=
   match acc, r with
@@ -146,6 +148,7 @@ def accumulate {α : Type u} {β : Type v} (acc : Except DecodeError β) (r : Ex
   | .error e₁, .error e₂ => .error (e₁ ++ e₂)
 
 /-- Both results, or the problems of whichever failed, both if both did. -/
+@[inline]
 def both {α : Type u} {β : Type v} (a : Except DecodeError α) (b : Except DecodeError β) :
     Except DecodeError (α × β) :=
   match a, b with
@@ -158,6 +161,7 @@ def both {α : Type u} {β : Type v} (a : Except DecodeError α) (b : Except Dec
 Every element decoded, or the problems of every element that failed, each under its index. A
 fold, so a long array costs no stack.
 -/
+@[specialize]
 def each {α : Type u} {γ : Type w} (decode : γ → Except DecodeError α) (xs : Array γ) :
     Except DecodeError (Array α) :=
   (xs.foldl (init := ((.ok #[] : Except DecodeError (Array α)), 0)) fun (acc, i) x =>

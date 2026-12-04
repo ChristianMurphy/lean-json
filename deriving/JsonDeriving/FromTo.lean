@@ -267,12 +267,25 @@ private meta def zipAll : List (Term × Ident) → TermElabM (Option (Term × Te
     | some (acc, pat) =>
       return some (← `(_root_.Json.DecodeError.both $r $acc), ← `(($n, $pat)))
 
-/-- Every result combined, every failure kept, then `build` applied to the values. -/
+/--
+Every result combined, every failure kept, then `build` applied to the values. When they all
+succeed the values are matched out directly; the nest of `both` is built only to gather failures,
+since on success it would allocate a pair per field only to take it apart again.
+-/
 private meta def combine (results : Array Term) (names : Array Ident) (build : Term) :
     TermElabM Term := do
-  match ← zipAll (results.toList.zip names.toList) with
-  | none => `(Except.ok $build)
-  | some (acc, pat) => `(Functor.map (fun $pat => $build) $acc)
+  let rs ← results.mapM fun _ => return mkIdent (← mkFreshUserName `r)
+  let body ← match ← zipAll (rs.toList.map (⟨·⟩) |>.zip names.toList) with
+    | none => `(Except.ok $build)
+    | some (acc, pat) =>
+      if results.size < 2 then `(Functor.map (fun $pat => $build) $acc)
+      else
+        let oks ← names.mapM fun n => `(Except.ok $n)
+        let wild ← names.mapM fun _ => `(_)
+        `(match $[$rs:ident],* with
+          | $[$oks],* => Except.ok $build
+          | $[$wild],* => Functor.map (fun $pat => $build) $acc)
+  (rs.zip results).foldrM (init := body) fun (r, result) acc => `(let $r := $result; $acc)
 
 /--
 The fields of an object, each decoded from the field its name gives. With `strict`, a field

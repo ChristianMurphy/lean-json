@@ -38,6 +38,30 @@ meta initialize denyUnknownFieldsAttr : TagAttribute ←
         throwError "@[json_deny_unknown_fields] applies to a structure or an inductive type, \
 not to {declName}"
 
+/-- A function this package generated: the type, the class it implements, and its name. -/
+structure CodecFun where
+  typeName : Name
+  className : Name
+  funName : Name
+deriving Inhabited
+
+private meta def addCodecFun (s : NameMap (NameMap Name)) (e : CodecFun) : NameMap (NameMap Name) :=
+  s.insert e.typeName ((s.find? e.typeName).getD {} |>.insert e.className e.funName)
+
+/--
+The encoder and decoder generated for each type, which a derived proof has to unfold by name. The
+names are chosen to avoid whatever else is in scope, so they cannot be recomputed later.
+-/
+meta initialize codecFunExt : SimplePersistentEnvExtension CodecFun (NameMap (NameMap Name)) ←
+  registerSimplePersistentEnvExtension {
+    addEntryFn := addCodecFun
+    addImportedFn := mkStateFromImportedEntries addCodecFun {}
+  }
+
+/-- The function generated for `className` on `typeName`, if this package generated one. -/
+meta def codecFun? (env : Environment) (typeName className : Name) : Option Name :=
+  (codecFunExt.getState env |>.find? typeName) >>= (·.find? className)
+
 private meta def mentions (indName : Name) (type : Expr) : Bool :=
   (type.find? (·.isConstOf indName)).isSome
 
@@ -93,7 +117,7 @@ where
     else `(_root_.Json.FromJson.fromJson? $j)
 
 /-- A field named with a trailing `?` is optional, and drops out of the object when absent. -/
-private meta def jsonFieldName (n : Name) : TermElabM (Bool × String) := do
+meta def jsonFieldName (n : Name) : TermElabM (Bool × String) := do
   let .str .anonymous s := n | throwError "cannot derive a JSON codec for the field name {n}"
   let stripped := s.dropEndWhile (· == '?') |>.copy
   return (s != stripped, stripped)
@@ -139,7 +163,7 @@ private meta def theOnlyType (ctx : Deriving.Context) (indName : Name) :
 types. Write the instances by hand."
 
 /-- The declared type of a structure field, which says whether the codec has to recurse. -/
-private meta def fieldType (indName : Name) (field : Name) : TermElabM Expr := do
+meta def fieldType (indName : Name) (field : Name) : TermElabM Expr := do
   let some info := getStructureInfo? (← getEnv) indName |
     throwError "{indName} is not a structure"
   let some fieldInfo := info.fieldInfo.find? (·.fieldName == field) |
@@ -335,7 +359,7 @@ private meta def mkFromJsonBodyForInduct (indVal : InductiveVal) (strict : Bool)
 /-! ## The commands -/
 
 open TSyntax.Compat in
-private meta def mkToJsonCmds (declName : Name) : TermElabM (Array Command) := do
+private meta def mkToJsonCmds (declName : Name) : TermElabM (Array Command × Name) := do
   let ctx ← mkContext ``_root_.Json.ToJson "toJson" declName
   let indVal ← theOnlyType ctx declName
   checkNames indVal
@@ -348,10 +372,10 @@ private meta def mkToJsonCmds (declName : Name) : TermElabM (Array Command) := d
     else
       mkToJsonBodyForInduct indVal aux header
   let auxCmd ← `(def $aux:ident $binders:bracketedBinder* : _root_.Json := $body)
-  return #[auxCmd] ++ (← mkInstanceCmds ctx ``_root_.Json.ToJson #[declName])
+  return (#[auxCmd] ++ (← mkInstanceCmds ctx ``_root_.Json.ToJson #[declName]), ctx.auxFunNames[0]!)
 
 open TSyntax.Compat in
-private meta def mkFromJsonCmds (declName : Name) : TermElabM (Array Command) := do
+private meta def mkFromJsonCmds (declName : Name) : TermElabM (Array Command × Name) := do
   let ctx ← mkContext ``_root_.Json.FromJson "fromJson" declName
   let indVal ← theOnlyType ctx declName
   checkNames indVal
@@ -394,18 +418,27 @@ private meta def mkFromJsonCmds (declName : Name) : TermElabM (Array Command) :=
     else
       `(instance $(mkIdent ctx.instName):ident $instBinders:bracketedBinder* : $instType :=
           ⟨$aux⟩)
-  return #[auxCmd, instCmd]
+  return (#[auxCmd, instCmd], ctx.auxFunNames[0]!)
+
+/-- Elaborates what was generated, and records the function for a derived proof to unfold. -/
+private meta def elabCodec (declName className : Name) (cmds : Array Command) (aux : Name) :
+    CommandElabM Unit := do
+  cmds.forM elabCommand
+  let funName ← liftCoreM <| realizeGlobalConstNoOverload (mkIdent aux)
+  modifyEnv (codecFunExt.addEntry · { typeName := declName, className, funName })
 
 meta def toJsonHandler (declNames : Array Name) : CommandElabM Bool := do
   if declNames.size == 1 && (← isInductive declNames[0]!) then
-    (← liftTermElabM <| mkToJsonCmds declNames[0]!).forM elabCommand
+    let (cmds, aux) ← liftTermElabM <| mkToJsonCmds declNames[0]!
+    elabCodec declNames[0]! ``_root_.Json.ToJson cmds aux
     return true
   else
     return false
 
 meta def fromJsonHandler (declNames : Array Name) : CommandElabM Bool := do
   if declNames.size == 1 && (← isInductive declNames[0]!) then
-    (← liftTermElabM <| mkFromJsonCmds declNames[0]!).forM elabCommand
+    let (cmds, aux) ← liftTermElabM <| mkFromJsonCmds declNames[0]!
+    elabCodec declNames[0]! ``_root_.Json.FromJson cmds aux
     return true
   else
     return false

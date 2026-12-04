@@ -102,6 +102,8 @@ Recursive types are derived too, through the type itself or an `Array`, `List` o
 
 A derived decoder ignores a field the type does not have. `@[json_deny_unknown_fields]` on the type makes it refuse one instead, in the object of a structure and in a constructor's named fields, reporting each as `unexpected` alongside any other problem. Give it before `deriving`, or with `attribute [json_deny_unknown_fields] T` before `deriving instance FromJson for T`.
 
+`deriving LawfulJson, WireJson`, after `ToJson, FromJson`, proves the derived codec's laws, so the trip through text (`fromJson?_parse_compress`) holds for the type with nothing written by hand. `Valid` is the conjunction of the fields' own, and each parameter needs the instances itself. A recursive, mutual or indexed type is refused, and needs its instances written by hand.
+
 ## Streams
 
 `readJson (h : IO.FS.Stream) (nBytes : Nat) (cfg : Config := {})`, `readJsonToEnd`, `writeJson` and `writeJsonPretty`. Reading enforces UTF-8 where the bytes arrive, as RFC 8259 section 8.1 requires.

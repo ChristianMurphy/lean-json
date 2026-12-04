@@ -13,31 +13,31 @@ namespace Test.Codecs
 structure Point where
   x : Nat
   y : Nat
-deriving ToJson, FromJson, BEq, Repr
+deriving ToJson, FromJson, LawfulJson, WireJson, BEq, Repr
 
 structure Person where
   name : String
   tags : Array String
   nickname? : Option String
   home : Point
-deriving Json.ToJson, Json.FromJson, BEq, Repr
+deriving Json.ToJson, Json.FromJson, Json.LawfulJson, Json.WireJson, BEq, Repr
 
 inductive Colour where
   | red
   | green
   | blue
-deriving ToJson, FromJson, BEq, Repr
+deriving ToJson, FromJson, LawfulJson, WireJson, BEq, Repr
 
 inductive Shape where
   | circle (radius : Nat)
   | rect (width : Nat) (height : Nat)
   | nothing
-deriving ToJson, FromJson, BEq, Repr
+deriving ToJson, FromJson, LawfulJson, WireJson, BEq, Repr
 
 inductive Positional where
   | pair : Nat → String → Positional
   | solo : Nat → Positional
-deriving ToJson, FromJson, BEq, Repr
+deriving ToJson, FromJson, LawfulJson, WireJson, BEq, Repr
 
 /-- Recursion through `Array`, which is where a derived decoder needs the count it carries. -/
 inductive Tree where
@@ -54,13 +54,13 @@ deriving ToJson, FromJson, BEq, Repr
 structure Closed where
   x : Nat
   label? : Option String
-deriving ToJson, FromJson, BEq, Repr
+deriving ToJson, FromJson, LawfulJson, WireJson, BEq, Repr
 
 @[json_deny_unknown_fields]
 inductive ClosedShape where
   | rect (width : Nat) (height : Nat)
   | pair : Nat → Nat → ClosedShape
-deriving ToJson, FromJson, BEq, Repr
+deriving ToJson, FromJson, LawfulJson, WireJson, BEq, Repr
 
 /-- The attribute given after the declaration, for a type derived with `deriving instance`. -/
 structure Later where
@@ -91,6 +91,50 @@ error: cannot derive a JSON codec for Test.Codecs.Twice.both: the fields a and a
 inductive Twice where
   | both (a : Nat) (a : Nat)
 deriving FromJson
+
+/-- A parameter's laws come from its instances, so the derived laws hold for any lawful payload. -/
+structure Box (α : Type) where
+  val : α
+  extra? : Option α
+deriving ToJson, FromJson, LawfulJson, WireJson
+
+structure Nothing where
+deriving ToJson, FromJson, LawfulJson, WireJson
+
+example : LawfulJson (Box (Option Shape)) := inferInstance
+example : WireJson (Array (Box Person)) := inferInstance
+
+/--
+error: cannot derive a proof about Test.Codecs.Tree's JSON codec, which is recursive. Write the instance by hand.
+-/
+#guard_msgs in
+deriving instance LawfulJson for Tree
+
+/--
+error: cannot derive a proof about Test.Codecs.Unencoded's JSON codec: derive Json.ToJson for it with this package first, in the same `deriving` clause or before it
+-/
+#guard_msgs in
+structure Unencoded where
+  x : Nat
+deriving LawfulJson
+
+/--
+A person written as text and read back is the person it was, for any person whose numbers fit the
+reading's limits. It is the claim the derived instances exist for: a nested structure, with an
+array, an optional field and another derived structure inside it, round trips through text with
+nothing proved about it by hand.
+
+`p` is any `Person`, and `hl` and `hw` say it is admitted by the derived `Valid`s, which for this
+type ask only that the coordinates of `home` be within the padding bound. `hdig` and `hdepth` are
+the default configuration's limits, as `fromJson?_parse_compress` states them. The conclusion is
+that the parse succeeds and decoding what it returns gives `p` back.
+-/
+theorem person_parse_compress (p : Person) (hl : LawfulJson.Valid p) (hw : WireJson.Valid p)
+    (hdig : Spec.NumbersFit 1000 (compress (toJson p)).toList)
+    (hdepth : depth (toJson p) ≤ 1024) :
+    ∃ j, parse (compress (toJson p)) = .ok j ∧ fromJson? j = .ok p :=
+  fromJson?_parse_compress hl hw (fun k hk => by cases hk; exact hdig)
+    (fun limit hl => by cases hl; exact hdepth)
 
 private def roundTrips [ToJson α] [FromJson α] [BEq α] [Repr α] (name : String) (v : α) :
     TestCase where

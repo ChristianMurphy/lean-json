@@ -254,6 +254,355 @@ instance {α : Type u} [ToJson α] [WireJson α] : WireJson (List α) where
   uniqueKeys_toJson l h :=
     WireJson.uniqueKeys_toJson (α := Array α) l.toArray fun x hx => h x (by simpa using hx)
 
+/-! ## Encoded objects and arrays -/
+
+/--
+An object holds only canonical numbers when every value in it does. It is how an encoder that
+builds an object from its fields' encodings passes canonicity on from them.
+
+`l` is the field list `mkObj` turns into an object, and `h` asks `CanonicalNumbers` of each value
+in it. The conclusion asks it of the object; names hold no numbers, so nothing is asked of them.
+-/
+theorem canonicalNumbers_mkObj {l : List (String × Json)} (h : ∀ p ∈ l, CanonicalNumbers p.2) :
+    CanonicalNumbers (mkObj l) := by
+  show canonicalNumbersFields l.toArray.toList = true
+  rw [List.toList_toArray]
+  induction l with
+  | nil => rfl
+  | cons p rest ih =>
+    simp only [canonicalNumbersFields, Bool.and_eq_true]
+    exact ⟨h p (by simp), ih fun q hq => h q (by simp [hq])⟩
+
+/--
+An object repeats no name, at any depth, when its own names are distinct and no value in it
+repeats one. It is how an encoder passes the key check on from its fields' encodings.
+
+`hn` says the names of `l`, in order, have no duplicate, which is what `distinctNames` checks at
+the object itself; `h` asks `UniqueKeys` of each value. The conclusion is `UniqueKeys` of the
+object `mkObj` builds from `l`.
+-/
+theorem uniqueKeys_mkObj {l : List (String × Json)} (hn : (l.map Prod.fst).Nodup)
+    (h : ∀ p ∈ l, UniqueKeys p.2) : UniqueKeys (mkObj l) := by
+  show (distinctNames l.toArray && uniqueKeysFields l.toArray.toList) = true
+  rw [Bool.and_eq_true, distinctNames_iff, List.toList_toArray]
+  refine ⟨by simpa [fieldNames] using hn, ?_⟩
+  clear hn
+  induction l with
+  | nil => rfl
+  | cons p rest ih =>
+    simp only [uniqueKeysFields, Bool.and_eq_true]
+    exact ⟨h p (by simp), ih fun q hq => h q (by simp [hq])⟩
+
+/--
+An array holds only canonical numbers when every element does. It is the positional counterpart of
+`canonicalNumbers_mkObj`, for an encoder that writes fields as an array.
+
+`l` is the list of elements and `h` asks `CanonicalNumbers` of each. The conclusion is about
+`arr l.toArray`, which is the form `#[...]` takes.
+-/
+theorem canonicalNumbers_arr {l : List Json} (h : ∀ j ∈ l, CanonicalNumbers j) :
+    CanonicalNumbers (arr l.toArray) := by
+  show canonicalNumbersList l.toArray.toList = true
+  rw [List.toList_toArray, canonicalNumbersList_iff]
+  exact h
+
+/--
+An array repeats no name when no element does, an array having no names of its own. It is the
+positional counterpart of `uniqueKeys_mkObj`.
+
+`l` is the list of elements and `h` asks `UniqueKeys` of each; the conclusion is about
+`arr l.toArray`.
+-/
+theorem uniqueKeys_arr {l : List Json} (h : ∀ j ∈ l, UniqueKeys j) : UniqueKeys (arr l.toArray) := by
+  show uniqueKeysList l.toArray.toList = true
+  rw [List.toList_toArray, uniqueKeysList_iff]
+  exact h
+
+/-! ## What a derived proof needs
+
+A derived encoder writes a structure as `mkObj` of a list of parts, one per field: a single
+name and value, or `opt` of an optional one. These take such a list apart a part at a time, so a
+generated proof is a term with one step per field, whatever the number of optional fields; a proof
+that split on each of them would be exponential in it.
+-/
+
+namespace Derived
+
+variable {P : Json → Prop}
+
+/--
+The last field of a given name, in a list with one more field at its head, is the last such field
+of the rest if it has one, and otherwise the head if that has the name. It is what lets `simp`
+find a field in an encoder's literal field list, one field at a time.
+
+`findLast? (p :: l).toArray k` is the lookup a decoder makes. On the right, `Option.or` prefers
+the answer from `l`, which is what makes the lookup the last match rather than the first.
+-/
+theorem findLast?_cons {α : Type u} (p : String × α) (l : List (String × α)) (k : String) :
+    findLast? (p :: l).toArray k = (findLast? l.toArray k).or (if p.1 = k then some p.2 else none) := by
+  have go : ∀ (l : List (String × α)) (init : Option α),
+      l.foldl (fun found (q : String × α) => if q.1 == k then some q.2 else found) init =
+        (l.foldl (fun found (q : String × α) => if q.1 == k then some q.2 else found) none).or
+          init := by
+    intro l
+    induction l with
+    | nil => simp
+    | cons q l ih =>
+      intro init
+      simp only [List.foldl_cons]
+      rw [ih, ih (if q.1 == k then some q.2 else none)]
+      split <;> simp
+  obtain ⟨k', v⟩ := p
+  simp only [findLast?, List.foldl_toArray', List.foldl_cons]
+  rw [go l]
+  simp
+
+/--
+No field of any name is found in an empty list. It ends the lookup `findLast?_cons` unrolls.
+
+`findLast? [].toArray k` is the lookup and `none` its answer, for every `k`.
+-/
+theorem findLast?_nil {α : Type u} (k : String) : findLast? ([] : List (String × α)).toArray k = none :=
+  rfl
+
+/--
+The last field of a given name in two lists joined is the last in the second if it has one, and
+otherwise the last in the first. It is what carries a lookup past an optional field's part, which
+`simp` cannot take apart into conses since whether it holds a field is not known.
+
+`findLast? (l₁ ++ l₂).toArray k` is the lookup; on the right, `Option.or` prefers the answer from
+`l₂`, the later fields, which is what makes it the last match.
+-/
+theorem findLast?_append {α : Type u} (l₁ l₂ : List (String × α)) (k : String) :
+    findLast? (l₁ ++ l₂).toArray k = (findLast? l₂.toArray k).or (findLast? l₁.toArray k) := by
+  induction l₁ with
+  | nil => simp [findLast?_nil]
+  | cons p rest ih => simp [findLast?_cons, ih, Option.or_assoc]
+
+/--
+Looking a name up in the part `opt` writes for an optional field finds the field's encoding when
+the names agree and the field is present, and nothing otherwise. It is what lets a lookup step
+over an optional field whose presence is not known.
+
+`opt k' l` is the part, empty for `none` and one field for `some a`. On the right, `l.map toJson`
+is `some (toJson a)` or `none` to match.
+-/
+theorem findLast?_opt {α : Type u} [ToJson α] (k' k : String) (l : Option α) :
+    findLast? (opt k' l).toArray k = if k' = k then l.map toJson else none := by
+  cases l <;> simp [opt, findLast?]
+
+/--
+A field the encoder wrote is decoded as the value it was written from, when that value round
+trips. It is the step a derived decoder's proof takes for each required field.
+
+`hf` says the last field named `k` in `fs` is `toJson a`, which is what a decoder finds when the
+encoder wrote `a` under `k` and no other field of that name. `e` is `a`'s own round trip. The
+conclusion is that `field?` decodes `a`, with no error from the path it adds.
+-/
+theorem field?_req {α : Type u} [ToJson α] [FromJson α] {fs : Array (String × Json)} {k : String}
+    {a : α} (e : fromJson? (toJson a) = .ok a) (hf : findLast? fs k = some (toJson a)) :
+    field? fromJson? fs k = .ok a := by
+  simp [field?, hf, DecodeError.at?, e, Except.mapError]
+
+/--
+An optional field the encoder wrote with `opt` is decoded as the value it was written from, present
+or not. It is the step for a field named with a trailing `?`, absent from the object when `none`.
+
+`hf` says the lookup of `k` finds `l`'s encoding when `l` is `some a` and nothing when it is
+`none`, which `findLast?_opt` gives. `e` is the `Option` round trip at `l`, which covers both:
+`none` is decoded from `null`, as `field?` decodes an absent field, and `some a` from `toJson a`.
+-/
+theorem field?_opt {α : Type u} [ToJson α] [FromJson α] {fs : Array (String × Json)} {k : String}
+    {l : Option α} (e : fromJson? (toJson l) = .ok l) (hf : findLast? fs k = l.map toJson) :
+    field? fromJson? fs k = .ok l := by
+  cases l with
+  | none =>
+    simp only [Option.map_none] at hf
+    simp only [field?, hf]
+    exact e
+  | some a =>
+    simp only [Option.map_some] at hf
+    simp only [field?, hf]
+    show DecodeError.at? _ (fromJson? (toJson (some a))) = _
+    rw [e]
+    rfl
+
+/--
+A decoder refusing unknown fields accepts an object whose names it knows. It is the step a derived
+proof takes for a type marked `@[json_deny_unknown_fields]`, whose decoder checks the names its
+encoder wrote.
+
+`h` says the names of `fs`, in order, occur within `ks`, which is what `names_single`, `names_opt`
+and `names_nil` build for a structure; it implies that each name of `fs` is in `ks`, which is what
+`onlyFields?` checks. The conclusion is that the check succeeds with no problem to report.
+-/
+theorem onlyFields?_of_names {fs : List (String × Json)} {ks : List String}
+    (h : (fs.map Prod.fst).Sublist ks) : onlyFields? fs.toArray ks.toArray = .ok () := by
+  have fixed : ∀ {β : Type} (f : β → String × Json → β) (l : List (String × Json)) (b : β),
+      (∀ p ∈ l, f b p = b) → l.foldl f b = b := by
+    intro β f l b hf
+    induction l with
+    | nil => rfl
+    | cons p rest ih =>
+      simp only [List.foldl_cons, hf p (by simp)]
+      exact ih fun q hq => hf q (by simp [hq])
+  unfold onlyFields?
+  rw [← Array.foldl_toList, List.toList_toArray]
+  refine fixed _ _ _ fun p hp => ?_
+  obtain ⟨k, v⟩ := p
+  have hk : k ∈ ks := h.subset (List.mem_map_of_mem (f := Prod.fst) hp)
+  simp [hk]
+
+/--
+No part, and so no value, fails a property when there are no parts. It ends a derived proof that
+every value an encoder writes has a property.
+
+The statement asks `P` of the value of every field of every part of the empty list, and nothing is
+there to ask it of.
+-/
+theorem fields_nil : ∀ part ∈ ([] : List (List (String × Json))), ∀ p ∈ part, P p.2 := by simp
+
+/--
+A part of one field adds that field's value to what must have a property. It is the step for a
+required field of a structure.
+
+`h` asks `P` of the value `v` and `t` of every value in the remaining parts; the conclusion asks it
+of every value in the list with the part `[(k, v)]` at its head.
+-/
+theorem fields_single {k : String} {v : Json} {parts : List (List (String × Json))} (h : P v)
+    (t : ∀ part ∈ parts, ∀ p ∈ part, P p.2) : ∀ part ∈ [(k, v)] :: parts, ∀ p ∈ part, P p.2 := by
+  intro part hpart p hp
+  rcases List.mem_cons.mp hpart with rfl | hpart
+  · simp_all
+  · exact t part hpart p hp
+
+/--
+An optional field's part adds its value to what must have a property, when it is present. It is
+the step for a field named with a trailing `?`.
+
+`h` asks `P` of `toJson l`, which for `some a` is `toJson a`, the value `opt` writes; for `none`
+`opt` writes nothing and `h` goes unused. `t` covers the remaining parts.
+-/
+theorem fields_opt {α : Type u} [ToJson α] {k : String} {l : Option α}
+    {parts : List (List (String × Json))} (h : P (toJson l))
+    (t : ∀ part ∈ parts, ∀ p ∈ part, P p.2) : ∀ part ∈ opt k l :: parts, ∀ p ∈ part, P p.2 := by
+  intro part hpart p hp
+  rcases List.mem_cons.mp hpart with rfl | hpart
+  · cases l with
+    | none => simp [opt] at hp
+    | some a =>
+      simp only [opt, List.mem_singleton] at hp
+      subst hp
+      exact h
+  · exact t part hpart p hp
+
+/--
+The names of no parts are a sublist of no names. It ends a derived proof that an encoder writes
+no name twice.
+
+The empty list of parts flattens to no fields, whose names are the empty list.
+-/
+theorem names_nil : (([] : List (List (String × Json))).flatten.map Prod.fst).Sublist [] := by simp
+
+/--
+A part of one field puts its name at the head of the names written. It is the step for a required
+field.
+
+`t` says the names of the remaining parts occur, in order, within `ks`; the conclusion says the
+names with `k` before them occur within `k :: ks`.
+-/
+theorem names_single {k : String} {v : Json} {parts : List (List (String × Json))}
+    {ks : List String} (t : (parts.flatten.map Prod.fst).Sublist ks) :
+    (([(k, v)] :: parts).flatten.map Prod.fst).Sublist (k :: ks) := by
+  simpa using t.cons_cons k
+
+/--
+An optional field's part writes its name or nothing, so the names written are within those that
+could be. The sublist, rather than equality, is what spares a proof from knowing which optional
+fields are present.
+
+`t` covers the remaining parts against `ks`. The conclusion holds whether `l` is `some`, when `k`
+is written, or `none`, when it is skipped.
+-/
+theorem names_opt {α : Type u} [ToJson α] {k : String} {l : Option α}
+    {parts : List (List (String × Json))} {ks : List String}
+    (t : (parts.flatten.map Prod.fst).Sublist ks) :
+    ((opt k l :: parts).flatten.map Prod.fst).Sublist (k :: ks) := by
+  cases l with
+  | none => simpa [opt] using t.cons k
+  | some _ => simpa [opt] using t.cons_cons k
+
+/--
+The values of no fields all have a property. It ends a derived proof about a constructor's
+field list.
+
+The statement asks `P` of every value in the empty list.
+-/
+theorem values_nil : ∀ p ∈ ([] : List (String × Json)), P p.2 := by simp
+
+/--
+One more field adds its value to what must have a property. It is the step for a field of a
+constructor, which is never optional.
+
+`h` asks `P` of `v` and `t` of every value of `l`; the conclusion asks it of every value of
+`(k, v) :: l`.
+-/
+theorem values_cons {k : String} {v : Json} {l : List (String × Json)} (h : P v)
+    (t : ∀ p ∈ l, P p.2) : ∀ p ∈ (k, v) :: l, P p.2 := by
+  intro p hp
+  rcases List.mem_cons.mp hp with rfl | hp
+  · exact h
+  · exact t p hp
+
+/--
+No elements all have a property. It ends a derived proof about a constructor's positional fields.
+
+The statement asks `P` of every member of the empty list.
+-/
+theorem elems_nil : ∀ j ∈ ([] : List Json), P j := by simp
+
+/--
+One more element adds itself to what must have a property. It is the step for a positional field.
+
+`h` asks `P` of `v` and `t` of every member of `l`; the conclusion asks it of every member of
+`v :: l`.
+-/
+theorem elems_cons {v : Json} {l : List Json} (h : P v) (t : ∀ j ∈ l, P j) : ∀ j ∈ v :: l, P j := by
+  intro j hj
+  rcases List.mem_cons.mp hj with rfl | hj
+  · exact h
+  · exact t j hj
+
+/--
+An object built from parts holds only canonical numbers when every value in every part does. It
+is the claim a derived structure's `WireJson` proof ends in.
+
+`h` is what `fields_single`, `fields_opt` and `fields_nil` build, one step per field; the
+conclusion is about the object `mkObj` makes of the flattened parts.
+-/
+theorem canonicalNumbers_mkObj_flatten {parts : List (List (String × Json))}
+    (h : ∀ part ∈ parts, ∀ p ∈ part, CanonicalNumbers p.2) : CanonicalNumbers (mkObj parts.flatten) :=
+  canonicalNumbers_mkObj fun p hp => by
+    obtain ⟨part, hpart, hp⟩ := List.mem_flatten.mp hp
+    exact h part hpart p hp
+
+/--
+An object built from parts repeats no name when the names that could be written are distinct and
+no value repeats one. It is the claim a derived structure's `WireJson` proof ends in.
+
+`hn` says the names written occur, in order, within `ks`, which `names_single`, `names_opt` and
+`names_nil` build; `hks` says `ks`, every name the structure could write, is free of duplicates,
+which the deriving handler has already checked. `h` covers the values.
+-/
+theorem uniqueKeys_mkObj_flatten {parts : List (List (String × Json))} {ks : List String}
+    (hn : (parts.flatten.map Prod.fst).Sublist ks) (hks : ks.Nodup)
+    (h : ∀ part ∈ parts, ∀ p ∈ part, UniqueKeys p.2) : UniqueKeys (mkObj parts.flatten) :=
+  uniqueKeys_mkObj (hks.sublist hn) fun p hp => by
+    obtain ⟨part, hpart, hp⟩ := List.mem_flatten.mp hp
+    exact h part hpart p hp
+
+end Derived
+
 /-! ## Through text -/
 
 variable {α : Type u} [ToJson α] [FromJson α] [LawfulJson α] [WireJson α] {cfg : Config} {x : α}

@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased]
+## [0.5.0] - 2026-12-04
 
 * Breaking: deriving a codec now refuses a type whose fields would share a JSON name, such as `x` and `x?`, rather than writing an object with a repeated name.
 * Breaking: decoders, accessors and path operations fail with a `DecodeError` listing every problem at its path, in place of a `String`.

@@ -21,8 +21,9 @@ derived for the same type, so they have to come after `ToJson` and `FromJson`.
 
 A proof is generated for the code generated, not searched for: it unfolds the encoder and decoder
 by name and takes one step per field, using the lemmas in `Json.Derived`. Each field's own law is
-an instance argument, so `Valid` is the conjunction of the fields' `Valid`. A recursive type is
-refused, the decoder's count of how deep to go being more than this handler proves anything about.
+an instance argument, so `Valid` is the conjunction of the fields' `Valid`. A recursive type gets
+`WireJson` but not `LawfulJson`, the decoder's count of how deep to go being more than this handler
+proves anything about.
 -/
 
 private inductive Shape where
@@ -31,10 +32,19 @@ private inductive Shape where
   | positional
   | named (names : Array String)
 
+/-- How a field refers to the type being derived, which decides how its law is proved. -/
+private inductive Kind where
+  | plain
+  | self
+  | array
+  | list
+  | option
+
 private structure Ctor where
   name : Name
   fields : Array Ident
   shape : Shape
+  kinds : Array Kind
 
 private structure Field where
   access : Name
@@ -57,6 +67,15 @@ private meta def splitHyps (h : Ident) (hs : Array Ident) : TermElabM (Array (TS
 private meta def freshIdents (base : Name) (n : Nat) : TermElabM (Array Ident) :=
   (Array.range n).mapM fun _ => return mkIdent (← mkFreshUserName base)
 
+private meta def kindOf (indName : Name) (type : Expr) : Kind :=
+  let inner (c : Name) :=
+    type.isAppOfArity c 1 && (type.getAppArgs[0]?.map (·.isAppOf indName)).getD false
+  if type.isAppOf indName then .self
+  else if inner ``Array then .array
+  else if inner ``List then .list
+  else if inner ``Option then .option
+  else .plain
+
 private meta def ctorsOf (indVal : InductiveVal) : TermElabM (Array Ctor) :=
   indVal.ctors.toArray.mapM fun ctorName => do
     let ctorInfo ← getConstInfoCtor ctorName
@@ -73,7 +92,8 @@ private meta def ctorsOf (indVal : InductiveVal) : TermElabM (Array Ctor) :=
         else if names.size == n then .named names
         else if n == 1 then .single
         else .positional
-      return { name := ctorName, fields := ← freshIdents `a n, shape }
+      let kinds ← xs[indVal.numParams:].toArray.mapM fun x => return kindOf indVal.name (← inferType x)
+      return { name := ctorName, fields := ← freshIdents `a n, shape, kinds }
 
 private meta def fieldsOf (indName : Name) : TermElabM (Array Field) := do
   let fields := getStructureFieldsFlattened (← getEnv) indName (includeSubobjectFields := false)
@@ -123,11 +143,11 @@ private meta def requireCodec (declName cls : Name) : TermElabM Name := do
     throwError "cannot derive a proof about {declName}'s JSON codec: derive {cls} for it with \
 this package first, in the same `deriving` clause or before it"
 
-private meta def checkDerivable (indVal : InductiveVal) : TermElabM Unit := do
+private meta def checkDerivable (indVal : InductiveVal) (allowRec : Bool := false) : TermElabM Unit := do
   if indVal.all.length != 1 || indVal.numIndices != 0 then
     throwError "cannot derive a proof about {indVal.name}'s JSON codec: it is defined mutually or \
 indexed. Write the instance by hand."
-  if indVal.isRec then
+  if indVal.isRec && (!allowRec || isStructure (← getEnv) indVal.name) then
     throwError "cannot derive a proof about {indVal.name}'s JSON codec, which is recursive. Write \
 the instance by hand."
 
@@ -251,11 +271,13 @@ private meta def wireStructProof (indName : Name) (canonical : Bool) (toAux : Id
       $(← namesChain fields) (by simp) $chain))
   `(fun $x $h => by $[$tacs]*)
 
-private meta def wireCtorTerm (canonical : Bool) (c : Ctor) (hs : Array Ident) : TermElabM Term := do
-  let law := mkCIdent
-    (if canonical then ``_root_.Json.WireJson.canonicalNumbers_toJson
-     else ``_root_.Json.WireJson.uniqueKeys_toJson)
-  let facts ← (c.fields.zip hs).mapM fun (a, hi) => `($law $a $hi)
+private meta def wireLaw (canonical : Bool) : Ident :=
+  mkCIdent (if canonical then ``_root_.Json.WireJson.canonicalNumbers_toJson
+    else ``_root_.Json.WireJson.uniqueKeys_toJson)
+
+/-- The constructor's encoding has the property, given a proof of it for each field's encoding. -/
+private meta def wireCtorTerm (canonical : Bool) (c : Ctor) (facts : Array Term) :
+    TermElabM Term := do
   let object (values : Term) : TermElabM Term :=
     if canonical then `(_root_.Json.canonicalNumbers_mkObj $values)
     else `(_root_.Json.uniqueKeys_mkObj (by simp) $values)
@@ -284,15 +306,101 @@ private meta def wireInductProof (indVal : InductiveVal) (canonical : Bool) (toA
     let shown ←
       if canonical then `(_root_.Json.CanonicalNumbers ($toAux _))
       else `(_root_.Json.UniqueKeys ($toAux _))
+    let facts ← (c.fields.zip hs).mapM fun (a, hi) => `($(wireLaw canonical) $a $hi)
     tacs := tacs.push (← `(tactic| show $shown))
-    tacs := tacs.push (← `(tactic| exact $(← wireCtorTerm canonical c hs)))
+    tacs := tacs.push (← `(tactic| exact $(← wireCtorTerm canonical c facts)))
     `(matchAltExpr| | $(← ctorPattern indVal c), $h:ident => by $[$tacs]*)
   `(fun $x $h => match $x:ident, $h:ident with $alts:matchAlt*)
 
-private meta def mkWireCmd (declName : Name) : TermElabM Command := do
+/-! ### A recursive type
+
+`Valid` is an inductive predicate, one constructor per constructor of the type: a field of the
+type itself must be valid in turn, as must each value in a container of it. The laws are proved
+by induction on it, so the recursion is structural and needs no measure, although the encoder's is
+well founded. That makes the encoder irreducible, so each case unfolds it with its own equation;
+the encoder's equations split on a field holding an `Option` of the type, and so does the case.
+-/
+
+/-- `∀ {a₁ … aₙ}, h₁ → … → hₙ → V (C a₁ … aₙ)`, the predicate's constructor for `c`. -/
+private meta def validCtor (V : Ident) (params : Array Ident) (c : Ctor) :
+    TermElabM (TSyntax ``Lean.Parser.Command.ctor) := do
+  let hyps ← (c.fields.zip c.kinds).mapM fun (a, kind) => do
+    match kind with
+    | .plain => `(_root_.Json.WireJson.Valid $a)
+    | .self => `($V $a)
+    | _ => `(∀ c ∈ $a, $V c)
+  let concl ← `($V (@$(mkCIdent c.name):ident $params* $(c.fields)*))
+  let body ← hyps.foldrM (init := concl) fun hyp acc => `($hyp → $acc)
+  let type ← if c.fields.isEmpty then pure body else `(∀ {$(c.fields)*}, $body)
+  `(Lean.Parser.Command.ctor| | $(mkIdent (Name.mkSimple c.name.getString!)):ident : $type)
+
+/-- A field's law, from its own instance or, where it holds the type, from the induction. -/
+private meta def recFact (canonical : Bool) (a hi : Ident) (ih : Option Ident) (kind : Kind) :
+    TermElabM Term := do
+  let some ih := ih | `($(wireLaw canonical) $a $hi)
+  match kind with
+  | .array =>
+    if canonical then `(_root_.Json.Derived.canonicalNumbers_arr_map $ih)
+    else `(_root_.Json.Derived.uniqueKeys_arr_map $ih)
+  | .list =>
+    if canonical then `(_root_.Json.canonicalNumbers_arr (_root_.Json.Derived.forall_mem_map $ih))
+    else `(_root_.Json.uniqueKeys_arr (_root_.Json.Derived.forall_mem_map $ih))
+  -- After the case split, `none` is written as `null` and `some v` as `v`.
+  | .option => `(by first | exact rfl | exact $ih _ rfl)
+  | _ => pure ih
+
+private meta def wireRecProof (V : Ident) (ctors : Array Ctor) (canonical : Bool)
+    (toAux : Ident) : TermElabM Term := do
+  let x := mkIdent (← mkFreshUserName `x)
+  let h := mkIdent (← mkFreshUserName `h)
+  let cases ← ctors.mapM fun c => do
+    let hs ← freshIdents `h c.fields.size
+    let mut ihs : Array (Option Ident) := #[]
+    for kind in c.kinds do
+      let ih ← mkFreshUserName `ih
+      ihs := ihs.push (if kind matches .plain then none else some (mkIdent ih))
+    let facts ← ((c.fields.zip hs).zip (ihs.zip c.kinds)).mapM fun ((a, hi), (ih, kind)) =>
+      recFact canonical a hi ih kind
+    let term ← wireCtorTerm canonical c facts
+    let mut tacs : Array (TSyntax `tactic) := #[]
+    for (a, kind) in c.fields.zip c.kinds do
+      if kind matches .option then tacs := tacs.push (← `(tactic| all_goals cases $a:ident))
+    let shown ←
+      if canonical then `(_root_.Json.CanonicalNumbers ($toAux _))
+      else `(_root_.Json.UniqueKeys ($toAux _))
+    tacs := tacs.push (← `(tactic| all_goals (show $shown; rw [$toAux:ident]; exact $term)))
+    let names ← (c.fields ++ hs ++ ihs.filterMap id).mapM fun n => `(Lean.binderIdent| $n:ident)
+    `(tactic| next $[$names]* => $[$tacs]*)
+  `(fun $x ($h : $V $x) => by
+      induction $h:ident
+      $[$cases]*)
+
+private meta def mkWireRecCmds (indVal : InductiveVal) (toAux : Ident) :
+    TermElabM (Array Command) := do
+  let argNames ← mkInductArgNames indVal
+  let binders ← instBinders indVal argNames #[``_root_.Json.ToJson, ``_root_.Json.WireJson]
+  let type ← mkInductiveApp indVal argNames
+  let validName := indVal.name ++ `WireJsonValid
+  -- Declared from the root, since the type may sit in another namespace than the command; inside
+  -- the declaration it is a local, found by its full name and not through `_root_`.
+  let decl := mkIdent (`_root_ ++ validName)
+  let V := mkCIdent validName
+  let ctors ← ctorsOf indVal
+  let validCtors ← ctors.mapM (validCtor (mkIdent validName) (argNames.map mkIdent))
+  let x := mkIdent (← mkFreshUserName `x)
+  let validCmd ← `(inductive $decl:ident $binders:bracketedBinder* : $type → Prop
+    $validCtors:ctor*)
+  let instCmd ← `(instance $binders:bracketedBinder* : _root_.Json.WireJson $type :=
+      { Valid := fun $x => $V $x
+        canonicalNumbers_toJson := $(← wireRecProof V ctors true toAux)
+        uniqueKeys_toJson := $(← wireRecProof V ctors false toAux) })
+  return #[validCmd, instCmd]
+
+private meta def mkWireCmds (declName : Name) : TermElabM (Array Command) := do
   let indVal ← getConstInfoInduct declName
-  checkDerivable indVal
+  checkDerivable indVal (allowRec := true)
   let toAux := mkCIdent (← requireCodec declName ``_root_.Json.ToJson)
+  if indVal.isRec then return ← mkWireRecCmds indVal toAux
   let argNames ← mkInductArgNames indVal
   let binders ← instBinders indVal argNames #[``_root_.Json.ToJson, ``_root_.Json.WireJson]
   let type ← `(_root_.Json.WireJson $(← mkInductiveApp indVal argNames))
@@ -303,11 +411,11 @@ private meta def mkWireCmd (declName : Name) : TermElabM Command := do
       pure (← wireStructProof declName true toAux, ← wireStructProof declName false toAux)
     else
       pure (← wireInductProof indVal true toAux, ← wireInductProof indVal false toAux)
-  `(set_option linter.unusedSimpArgs false in
+  return #[← `(set_option linter.unusedSimpArgs false in
     instance $binders:bracketedBinder* : $type :=
       { Valid := fun $x => $valid
         canonicalNumbers_toJson := $canonicalProof
-        uniqueKeys_toJson := $uniqueProof })
+        uniqueKeys_toJson := $uniqueProof })]
 
 meta def lawfulJsonHandler (declNames : Array Name) : CommandElabM Bool := do
   if declNames.size == 1 && (← isInductive declNames[0]!) then
@@ -318,7 +426,7 @@ meta def lawfulJsonHandler (declNames : Array Name) : CommandElabM Bool := do
 
 meta def wireJsonHandler (declNames : Array Name) : CommandElabM Bool := do
   if declNames.size == 1 && (← isInductive declNames[0]!) then
-    elabCommand (← liftTermElabM <| mkWireCmd declNames[0]!)
+    (← liftTermElabM <| mkWireCmds declNames[0]!).forM elabCommand
     return true
   else
     return false

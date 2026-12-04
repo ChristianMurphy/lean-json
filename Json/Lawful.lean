@@ -574,6 +574,45 @@ theorem elems_cons {v : Json} {l : List Json} (h : P v) (t : ∀ j ∈ l, P j) :
   · exact t j hj
 
 /--
+An array encoded element by element holds only canonical numbers when each element's encoding
+does. It is the step for a field holding an array of the type being derived, whose encoding maps
+the encoder itself over the array.
+
+`f` is the element encoder and `h` asks `CanonicalNumbers` of `f c` for each `c` in `xs`; the
+conclusion is about `arr (xs.map f)`, the form the encoder writes.
+-/
+theorem canonicalNumbers_arr_map {α : Type u} {xs : Array α} {f : α → Json}
+    (h : ∀ c ∈ xs, CanonicalNumbers (f c)) : CanonicalNumbers (arr (xs.map f)) := by
+  show canonicalNumbersList (xs.map f).toList = true
+  rw [canonicalNumbersList_iff]
+  simpa using h
+
+/--
+An array encoded element by element repeats no name when no element's encoding does. It is the
+counterpart of `canonicalNumbers_arr_map` for the key check.
+
+`f` is the element encoder and `h` asks `UniqueKeys` of `f c` for each `c` in `xs`; an array adds
+no names, so the conclusion about `arr (xs.map f)` needs nothing more.
+-/
+theorem uniqueKeys_arr_map {α : Type u} {xs : Array α} {f : α → Json}
+    (h : ∀ c ∈ xs, UniqueKeys (f c)) : UniqueKeys (arr (xs.map f)) := by
+  show uniqueKeysList (xs.map f).toList = true
+  rw [uniqueKeysList_iff]
+  simpa using h
+
+/--
+What holds of each element's encoding holds of every member of the encoded list. It is the step
+for a field holding a list of the type being derived, which is encoded through an array of the
+mapped list.
+
+`h` asks `P` of `f c` for each `c` in `l`; the conclusion asks it of each member of `l.map f`,
+which are exactly those encodings.
+-/
+theorem forall_mem_map {α : Type u} {l : List α} {f : α → Json} (h : ∀ c ∈ l, P (f c)) :
+    ∀ j ∈ l.map f, P j := by
+  simpa using h
+
+/--
 An object built from parts holds only canonical numbers when every value in every part does. It
 is the claim a derived structure's `WireJson` proof ends in.
 

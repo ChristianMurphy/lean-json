@@ -43,12 +43,12 @@ deriving ToJson, FromJson, LawfulJson, WireJson, BEq, Repr
 inductive Tree where
   | leaf (value : Nat)
   | node (children : Array Tree)
-deriving ToJson, FromJson, BEq, Repr
+deriving ToJson, FromJson, WireJson, BEq, Repr
 
 /-- Recursion through `List` and `Option`, the other two shapes the handler generates. -/
 inductive Chain where
   | link (label : String) (next : Option Chain) (branches : List Chain)
-deriving ToJson, FromJson, BEq, Repr
+deriving ToJson, FromJson, WireJson, BEq, Repr
 
 @[json_deny_unknown_fields]
 structure Closed where
@@ -117,6 +117,46 @@ error: cannot derive a proof about Test.Codecs.Unencoded's JSON codec: derive Js
 structure Unencoded where
   x : Nat
 deriving LawfulJson
+
+/-- Recursion written directly, positionally and by name, with a field that is not recursive. -/
+inductive Expr where
+  | lit : Int → Expr
+  | add : Expr → Expr → Expr
+  | neg (e : Expr)
+  | named (x : Json) (body : Expr)
+  | unit
+deriving ToJson, WireJson
+
+/-- Recursion under a parameter. -/
+inductive Rose (α : Type) where
+  | node (v : α) (kids : List (Rose α))
+deriving ToJson, WireJson
+
+/-- Two `Option`s of the type in one constructor, whose encoder has an equation per combination. -/
+inductive Two where
+  | pair (l : Option Two) (r : Option Two) (n : Nat)
+  | stop
+deriving ToJson, WireJson
+
+example : WireJson (Rose (Option Expr)) := inferInstance
+
+/--
+Any tree whose numbers fit the default limits is printed as text the default parser reads back as
+the tree's encoding. It is what a derived `WireJson` gives a recursive type: the default
+configuration refuses repeated names and reads only canonical numbers, and the encoding of every
+admitted tree, however deep, has neither problem.
+
+`t` is any `Tree`, and `hw` says it is admitted, which for `Tree` asks nothing beyond each leaf's
+`Nat` being admitted, and that holds of every `Nat`; it is an inductive predicate, so a proof of it
+follows the shape of `t`. `hdig` and `hdepth` are the default configuration's limits. The
+conclusion is that parsing the compact text gives the encoding back.
+-/
+theorem tree_parse_compress (t : Tree) (hw : WireJson.Valid t)
+    (hdig : Spec.NumbersFit 1000 (compress (toJson t)).toList)
+    (hdepth : depth (toJson t) ≤ 1024) : parse (compress (toJson t)) = .ok (toJson t) :=
+  parse_compress_of_fits (fun k hk => by cases hk; exact hdig)
+    (.inr (WireJson.uniqueKeys_toJson t hw)) (fun limit hl => by cases hl; exact hdepth)
+    (WireJson.canonicalNumbers_toJson t hw)
 
 /--
 A person written as text and read back is the person it was, for any person whose numbers fit the

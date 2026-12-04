@@ -1,5 +1,9 @@
 # Changelog
 
+## [Unreleased]
+
+* Breaking: deriving a codec now refuses a type whose fields would share a JSON name, such as `x` and `x?`, rather than writing an object with a repeated name.
+
 ## [0.4.0] - 2026-11-23
 
 * Breaking: requires Lean 4.36.0; move to `leanprover/lean4:v4.36.0` to use this release.

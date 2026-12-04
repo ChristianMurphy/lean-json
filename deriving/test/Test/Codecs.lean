@@ -50,6 +50,23 @@ inductive Chain where
   | link (label : String) (next : Option Chain) (branches : List Chain)
 deriving ToJson, FromJson, BEq, Repr
 
+/--
+error: cannot derive a JSON codec for Test.Codecs.Clash: the fields x and x? would both be written as "x", and an object may not repeat a name
+-/
+#guard_msgs in
+structure Clash where
+  x : Nat
+  x? : Option Nat
+deriving ToJson
+
+/--
+error: cannot derive a JSON codec for Test.Codecs.Twice.both: the fields a and a would both be written as "a", and an object may not repeat a name
+-/
+#guard_msgs in
+inductive Twice where
+  | both (a : Nat) (a : Nat)
+deriving FromJson
+
 private def roundTrips [ToJson α] [FromJson α] [BEq α] [Repr α] (name : String) (v : α) :
     TestCase where
   name := name

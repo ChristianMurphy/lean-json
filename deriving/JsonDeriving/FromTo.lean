@@ -81,10 +81,42 @@ where
     else `(_root_.Json.FromJson.fromJson? $j)
 
 /-- A field named with a trailing `?` is optional, and drops out of the object when absent. -/
-private meta def jsonFieldName (n : Name) : TermElabM (Bool × Term) := do
+private meta def jsonFieldName (n : Name) : TermElabM (Bool × String) := do
   let .str .anonymous s := n | throwError "cannot derive a JSON codec for the field name {n}"
   let stripped := s.dropEndWhile (· == '?') |>.copy
-  return (s != stripped, Lean.quote stripped)
+  return (s != stripped, stripped)
+
+/--
+Refuses fields written under one name, as `x` and `x?` are, or two constructor arguments that
+share a binder name: the object would repeat a name, which the default parser refuses.
+-/
+private meta def distinctNames (owner : Name) (fields : Array (Name × String)) :
+    TermElabM Unit := do
+  let mut seen : Std.HashMap String Name := {}
+  for (field, name) in fields do
+    if let some earlier := seen[name]? then
+      throwError "cannot derive a JSON codec for {owner}: the fields {earlier} and {field} would \
+both be written as \"{name}\", and an object may not repeat a name"
+    seen := seen.insert name field
+
+private meta def checkNames (indVal : InductiveVal) : TermElabM Unit := do
+  if isStructure (← getEnv) indVal.name then
+    let fields := getStructureFieldsFlattened (← getEnv) indVal.name
+      (includeSubobjectFields := false)
+    let names ← fields.mapM fun field => return (field, (← jsonFieldName field).2)
+    distinctNames indVal.name names
+  else
+    for ctorName in indVal.ctors do
+      let ctorInfo ← getConstInfoCtor ctorName
+      let named ← forallTelescopeReducing ctorInfo.type fun xs _ => do
+        let mut named := #[]
+        for x in xs[indVal.numParams:] do
+          let userName := (← x.fvarId!.getDecl).userName
+          if let .str .anonymous s := userName then
+            named := named.push (userName, s)
+        return named
+      -- Only a constructor whose fields are all named is written as an object.
+      if named.size == ctorInfo.numFields then distinctNames ctorName named
 
 private meta def theOnlyType (ctx : Deriving.Context) (indName : Name) :
     TermElabM InductiveVal := do
@@ -114,6 +146,7 @@ private meta def mkToJsonBodyForStruct (indName : Name) (aux : Ident) (header : 
   let fields := getStructureFieldsFlattened (← getEnv) indName (includeSubobjectFields := false)
   let parts ← fields.mapM fun field => do
     let (isOptional, name) ← jsonFieldName field
+    let name := Lean.quote name
     let type ← fieldType indName field
     let access ← `(($target).$(mkIdent field):ident)
     if isOptional then
@@ -182,7 +215,7 @@ private meta def mkFromJsonBodyForStruct (indName : Name) (aux : Ident) (fuel : 
     (json : Ident) : TermElabM Term := do
   let fields := getStructureFieldsFlattened (← getEnv) indName (includeSubobjectFields := false)
   let getters : Array (TSyntax `doElem) ← fields.mapM fun field => do
-    let (_, name) ← jsonFieldName field
+    let name := Lean.quote (← jsonFieldName field).2
     let type ← fieldType indName field
     let source ← `(($json).getObjValD $name)
     let decoded ← decodeField indName aux fuel source type
@@ -248,6 +281,7 @@ open TSyntax.Compat in
 private meta def mkToJsonCmds (declName : Name) : TermElabM (Array Command) := do
   let ctx ← mkContext ``_root_.Json.ToJson "toJson" declName
   let indVal ← theOnlyType ctx declName
+  checkNames indVal
   let aux := mkIdent ctx.auxFunNames[0]!
   let header ← mkHeader ``_root_.Json.ToJson 1 indVal
   let binders := header.binders
@@ -263,6 +297,7 @@ open TSyntax.Compat in
 private meta def mkFromJsonCmds (declName : Name) : TermElabM (Array Command) := do
   let ctx ← mkContext ``_root_.Json.FromJson "fromJson" declName
   let indVal ← theOnlyType ctx declName
+  checkNames indVal
   let aux := mkIdent ctx.auxFunNames[0]!
   let header ← mkHeader ``_root_.Json.FromJson 0 indVal
   -- Only a recursive type needs the count, and computing the depth to seed it is a traversal of

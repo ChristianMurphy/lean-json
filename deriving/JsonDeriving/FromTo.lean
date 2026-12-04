@@ -180,18 +180,30 @@ private meta def mkToJsonBodyForStruct (indName : Name) (aux : Ident) (header : 
     TermElabM Term := do
   let target := mkIdent header.targetNames[0]!
   let fields := getStructureFieldsFlattened (← getEnv) indName (includeSubobjectFields := false)
-  let parts ← fields.mapM fun field => do
+  -- A recursive encoder takes the value apart with a pattern, not projections, so that termination
+  -- sees each field as a part of the value, as it does for an inductive type.
+  let isRec := (← getConstInfoInduct indName).isRec
+  let bound ← fields.mapM fun field => do
+    if isRec then pure (mkIdent (← mkFreshUserName `a) : Term)
+    else `(($target).$(mkIdent field):ident)
+  let parts ← (fields.zip bound).mapM fun (field, access) => do
     let (isOptional, name) ← jsonFieldName field
     let name := Lean.quote name
     let type ← fieldType indName field
-    let access ← `(($target).$(mkIdent field):ident)
     if isOptional then
+      if let some inner := containerArg? ``Option type then
+        if inner.isAppOf indName then
+          let v := mkIdent (← mkFreshUserName `v)
+          return ← `(match $access:term with | none => [] | some $v => [($name, $aux $v)])
       if mentions indName type then unsupportedField indName type
       else `(_root_.Json.opt $name $access)
     else
       let encoded ← encodeField indName aux access type
       `([($name, $encoded)])
-  `(_root_.Json.mkObj <| List.flatten [$parts,*])
+  let obj ← `(_root_.Json.mkObj <| List.flatten [$parts,*])
+  if !isRec then return obj
+  let fieldIds := fields.map mkIdent
+  `(match $target:ident with | { $[$fieldIds:ident := $bound],* } => $obj)
 
 private meta def mkToJsonBodyForInduct (indVal : InductiveVal) (aux : Ident) (header : Header) :
     TermElabM Term := do

@@ -117,13 +117,23 @@ error: cannot derive a proof about Test.Codecs.Forest's JSON codec: it is define
 #guard_msgs in
 deriving instance LawfulJson for Forest
 
+/-- A recursive structure, through every shape a field can recurse in, an optional one included. -/
+structure Branch where
+  label : String
+  kids : Array Branch
+  more : List Branch
+  next : Option Branch
+  alt? : Option Branch
+deriving ToJson, FromJson, BEq, Repr
+
+private def leafBranch (label : String) : Branch :=
+  { label, kids := #[], more := [], next := none, alt? := none }
+
 /--
 error: cannot derive a proof about Test.Codecs.Branch's JSON codec, which is a recursive structure. Write the instance by hand.
 -/
 #guard_msgs in
-structure Branch where
-  kids : Array Branch
-deriving LawfulJson
+deriving instance LawfulJson for Branch
 
 /--
 error: cannot derive a proof about Test.Codecs.Unencoded's JSON codec: derive Json.ToJson for it with this package first, in the same `deriving` clause or before it
@@ -252,7 +262,12 @@ def encoding : Array TestCase := #[
     "{\"pair\":[1,\"a\"]}",
   encodesTo "recursion is written through the array" (Tree.node #[.leaf 1, .node #[.leaf 2]])
     ("{\"node\":{\"children\":[{\"leaf\":{\"value\":1}}," ++
-      "{\"node\":{\"children\":[{\"leaf\":{\"value\":2}}]}}]}}")
+      "{\"node\":{\"children\":[{\"leaf\":{\"value\":2}}]}}]}}"),
+  -- In a recursive structure too, an absent `next` is null while an absent `alt?` is left out.
+  encodesTo "a recursive structure's optional field is written only when present"
+    { leafBranch "a" with alt? := some (leafBranch "b") }
+    ("{\"label\":\"a\",\"kids\":[],\"more\":[],\"next\":null," ++
+      "\"alt\":{\"label\":\"b\",\"kids\":[],\"more\":[],\"next\":null}}")
 ]
 
 private def deepTree : Nat → Tree
@@ -262,6 +277,13 @@ private def deepTree : Nat → Tree
 private def chain : Nat → Chain
   | 0 => .link "end" none []
   | n + 1 => .link s!"l{n}" (some (chain n)) [.link "side" none []]
+
+private def branch : Nat → Branch
+  | 0 => leafBranch "end"
+  | n + 1 =>
+    { label := s!"b{n}", kids := #[branch n], more := [leafBranch "m"],
+      next := if n % 2 == 0 then some (branch n) else none,
+      alt? := if n % 3 == 0 then some (leafBranch "a") else none }
 
 def decoding : Array TestCase := #[
   roundTrips "a structure" { x := 1, y := 2 : Point },
@@ -279,6 +301,7 @@ def decoding : Array TestCase := #[
   -- nothing until the value itself runs out.
   roundTrips "a tree two hundred deep" (deepTree 200),
   roundTrips "recursion through a list and an option" (chain 20),
+  roundTrips "a recursive structure" (branch 8),
   -- Everything above went through the printer and the parser, not just the two codecs.
   { name := "a value survives the text as well as the encoding"
     run :=

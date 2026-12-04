@@ -10,6 +10,7 @@
 * `LawfulJson` and `WireJson` classes for codec round trips, with instances for the core types and the trip through text for any type that has both.
 * `deriving LawfulJson, WireJson` proves the laws of a derived codec, recursive types included.
 * Theorems characterising `maxNumberDigits` exactly: completeness and the round trip hold under the limit for text whose numbers fit it, and nothing accepted breaks it.
+* Deriving a codec for a recursive structure no longer fails to prove the encoder terminates, and an optional field may now hold the structure itself.
 
 ## [0.4.0] - 2026-11-23
 

@@ -8,6 +8,7 @@ public import Json.Parser
 public import Json.Spec
 public import Json.Spec.Unambiguity
 public import Json.Spec.Canonical
+public import Json.Spec.Digits
 
 public section
 
@@ -365,6 +366,86 @@ theorem expPart_sound {p : s.Pos} {r : Consumed (Int × Nat) p} (h : expPart p =
     rw [← h]
     exact Spec.Exp.absent
 
+
+/--
+The integer part's digit count is the number of characters it took, every one a digit.
+`intPart_sound` drops the count, `Int'` having no place for it, but the digit limit is applied
+to it.
+
+`h : intPart p = .ok r` says the scan succeeded. The conclusion splits the text at `p` into `pre`,
+the characters taken, and what remains at `r.pos`, with every character of `pre` a digit and
+`r.value.2` its length. The `'0'` branch takes the single digit `'0'` and counts one; the other is
+`digits_sound` read through `Spec.digits_split`.
+-/
+theorem intPart_count {p : s.Pos} {r : Scanned (Nat × Nat) p} (h : intPart p = .ok r) :
+    ∃ pre, remaining p = pre ++ remaining r.pos ∧ (∀ c ∈ pre, Spec.isDigit c = true) ∧
+      pre.length = r.value.2 := by
+  rw [intPart] at h
+  split at h
+  · next q hc =>
+    injection h with h
+    subst h
+    exact ⟨['0'], by simp [remaining_step hc], by simp [Spec.isDigit], rfl⟩
+  · next c q hne hc =>
+    split at h
+    · next hd =>
+      injection h with h
+      subst h
+      exact Spec.digits_split (digits_sound hc hd)
+    · simp at h
+  · simp at h
+
+/--
+The exponent's digit count is the number of digits among the characters after its marker.
+`expPart_sound` drops the count, `Exp` having no place for it, but the digit limit is applied to
+it separately from the significand's.
+
+`h : expPart p = .ok r` says the scan succeeded. Either nothing was taken and the count is zero,
+or the text at `p` is a marker `e`, then `pre`, then what remains at `r.pos`, with `r.value.2`
+digits in `pre`. `pre` is an optional sign followed by the run `digits_sound` describes, and the
+sign is not a digit, so it leaves the count as the run's length.
+-/
+theorem expPart_count {p : s.Pos} {r : Consumed (Int × Nat) p} (h : expPart p = .ok r) :
+    (remaining r.pos = remaining p ∧ r.value.2 = 0) ∨
+      ∃ e pre, remaining p = e :: (pre ++ remaining r.pos) ∧ (e = 'e' ∨ e = 'E') ∧
+        pre.countP Spec.isDigit = r.value.2 := by
+  rw [expPart] at h
+  split at h
+  · next e q he =>
+    split at h
+    · next hcond =>
+      have hE : e = 'e' ∨ e = 'E' := by
+        rcases Bool.or_eq_true .. ▸ hcond with h' | h'
+        · exact .inl (eq_of_beq h')
+        · exact .inr (eq_of_beq h')
+      split at h
+      · next negative w hsign hs =>
+        split at h
+        · next c t hd =>
+          split at h
+          · next hdig =>
+            injection h with h
+            subst h
+            obtain ⟨run, hrun, hall, hlen⟩ := Spec.digits_split (digits_sound hd hdig)
+            have hcount : run.countP Spec.isDigit = run.length := List.countP_eq_length.mpr hall
+            rcases expSign_sound q with ⟨-, hpos⟩ | ⟨-, hplus⟩ | ⟨-, hminus⟩
+            · simp only [hs] at hpos
+              subst hpos
+              exact .inr ⟨e, run, by rw [remaining_step he, hrun], hE, by simpa [hcount] using hlen⟩
+            · simp only [hs] at hplus
+              refine .inr ⟨e, '+' :: run, by rw [remaining_step he, hplus, hrun]; rfl, hE, ?_⟩
+              simpa [List.countP_cons, hcount, Spec.isDigit] using hlen
+            · simp only [hs] at hminus
+              refine .inr ⟨e, '-' :: run, by rw [remaining_step he, hminus, hrun]; rfl, hE, ?_⟩
+              simpa [List.countP_cons, hcount, Spec.isDigit] using hlen
+          · simp at h
+        · simp at h
+    · injection h with h
+      subst h
+      exact .inl ⟨rfl, rfl⟩
+  · injection h with h
+    subst h
+    exact .inl ⟨rfl, rfl⟩
 
 /--
 The four parts of a number, assembled after a sign that has already been read, are a `number` of

@@ -4,6 +4,7 @@ Released under Apache 2.0 license as described in the file LICENSE.
 -/
 module
 
+public import Json.Parser.Digits
 public import Json.Parser.Soundness
 public import Json.Parser.UniqueKeys
 public import Json.Spec.Follow
@@ -392,14 +393,17 @@ does in the soundness direction.
 
 `hi`, `hfr` and `hex` are the integer, fraction and exponent derivations threaded through `u₂`
 and `u₃`, and `hft` says the number has ended, which is what supplies each part's maximality
-condition through `noDigit_after_int`, `noFrac_after_exp` and `noExp_of_follows`. `hlim` turns the
-digit limit off, without which a long significand would be refused and the scan would fail. The
-conclusion produces the result, its value written as the grammar computes it, and its stopping
-position.
+condition through `noDigit_after_int`, `noFrac_after_exp` and `noExp_of_follows`. `hlim` says
+the characters the number takes have digits within any configured limit, without which the
+scanner would refuse them. The conclusion produces the result, its value written as the grammar
+computes it, and its stopping position. `unsignedNumber_digits` says the counts the scanner tests
+are those of the token, so `hlim` is exactly what keeps both tests from firing.
 -/
 theorem unsignedNumber_complete {cfg : Config} {p : s.Pos} {neg : Bool} {i f nf : Nat} {e : Int}
     {u₂ u₃ t : List Char} (hi : Spec.Int' (remaining p) i u₂) (hfr : Spec.Frac u₂ f nf u₃)
-    (hex : Spec.Exp u₃ e t) (hft : Spec.Follows t) (hlim : cfg.maxNumberDigits = none) :
+    (hex : Spec.Exp u₃ e t) (hft : Spec.Follows t)
+    (hlim : ∀ k, cfg.maxNumberDigits = some k → ∀ tok, remaining p = tok ++ t →
+      Spec.significandDigits tok ≤ k ∧ Spec.exponentDigits tok ≤ k) :
     ∃ r : Scanned Number p, unsignedNumber cfg p neg = .ok r ∧
       r.value = Number.normalize
         (if neg then -((i * 10 ^ nf + f : Nat) : Int) else ((i * 10 ^ nf + f : Nat) : Int))
@@ -409,7 +413,13 @@ theorem unsignedNumber_complete {cfg : Config} {p : s.Pos} {neg : Bool} {i f nf 
   obtain ⟨rf, hrf, hrfv, hrfp⟩ := fracPart_complete hfr (Spec.noFrac_after_exp hex hft)
   rw [← hrfp] at hex
   obtain ⟨rx, hrx, hrxv, hrxp⟩ := expPart_complete hex (Spec.noExp_of_follows hft)
-  simp only [unsignedNumber, hri, hrf, hrx, tooManyDigits, hlim, Bool.or_self]
+  obtain ⟨tok, htok, hsig, hexp⟩ := unsignedNumber_digits hri hrf hrx
+  rw [hrxp] at htok
+  have h₁ : tooManyDigits cfg (ri.value.2 + rf.value.2) = false :=
+    tooManyDigits_eq_false.mpr fun k hk => hsig ▸ (hlim k hk tok htok).1
+  have h₂ : tooManyDigits cfg rx.value.2 = false :=
+    tooManyDigits_eq_false.mpr fun k hk => hexp ▸ (hlim k hk tok htok).2
+  simp only [unsignedNumber, hri, hrf, hrx, h₁, h₂, Bool.or_self]
   refine ⟨_, rfl, ?_, hrxp⟩
   simp only [hriv, hrfv, hrxv]
 
@@ -417,13 +427,16 @@ theorem unsignedNumber_complete {cfg : Config} {p : s.Pos} {neg : Bool} {i f nf 
 Whatever number a derivation read, the scanner reads, returning the same value and stopping in the
 same place. It is where the number half of completeness is finished.
 
-`h` is a `Num` derivation leaving `t`, `hft` says the number has ended there, and `hlim` turns the
-digit limit off. The conclusion produces `r` with `number cfg p = .ok r`, `r.value = n` and
+`h` is a `Num` derivation leaving `t`, `hft` says the number has ended there, and `hlim` says
+the characters it takes have digits within any configured limit. A leading `'-'` counts toward
+neither, by `Spec.digits_minus`, so the bound passes to the unsigned part. The conclusion produces `r` with `number cfg p = .ok r`, `r.value = n` and
 `remaining r.pos = t`. `Spec.sign_head` decides which of the scanner's branches applies; its third
 branch, the end of the text, cannot arise, `Int'` requiring a character.
 -/
 theorem number_complete {cfg : Config} {p : s.Pos} {n : Number} {t : List Char}
-    (h : Spec.Num (remaining p) n t) (hft : Spec.Follows t) (hlim : cfg.maxNumberDigits = none) :
+    (h : Spec.Num (remaining p) n t) (hft : Spec.Follows t)
+    (hlim : ∀ k, cfg.maxNumberDigits = some k → ∀ tok, remaining p = tok ++ t →
+      Spec.significandDigits tok ≤ k ∧ Spec.exponentDigits tok ≤ k) :
     ∃ r : Scanned Number p, number cfg p = .ok r ∧ r.value = n ∧ remaining r.pos = t := by
   cases h with
   | mk hs hi hfr hex =>
@@ -439,7 +452,13 @@ theorem number_complete {cfg : Config} {p : s.Pos} {n : Number} {t : List Char}
       · rw [remaining_step hz] at hm
         injection hm with _ hst
         rw [← hst] at hi
-        obtain ⟨ru, hru, hruv, hrup⟩ := unsignedNumber_complete hi hfr hex hft hlim
+        have hlim' : ∀ k, cfg.maxNumberDigits = some k → ∀ tok, remaining q = tok ++ t →
+            Spec.significandDigits tok ≤ k ∧ Spec.exponentDigits tok ≤ k := by
+          intro k hk tok htok
+          obtain ⟨hs', he'⟩ := Spec.digits_minus tok
+          have := hlim k hk ('-' :: tok) (by rw [remaining_step hz, htok]; rfl)
+          exact ⟨hs' ▸ this.1, he' ▸ this.2⟩
+        obtain ⟨ru, hru, hruv, hrup⟩ := unsignedNumber_complete hi hfr hex hft hlim'
         rw [hru]
         exact ⟨_, rfl, hruv, hrup⟩
     · next q hne hz =>
@@ -1634,11 +1653,87 @@ scanner passes over that only when it next looks, so the conclusions are stated 
 than with equality.
 -/
 
+/-- The configured digit limit, if there is one, holds of every number in `l`. -/
+private def DigitsFit (cfg : Config) (l : List Char) : Prop :=
+  ∀ k, cfg.maxNumberDigits = some k → Spec.NumbersFit k l
+
+/--
+With no digit limit configured there is nothing to fit, so every text fits. It is how the
+statements that turn the limit off follow from the ones that allow it.
+
+`h : cfg.maxNumberDigits = none` says no limit is set, and the conclusion holds of any `l`. No `k`
+can be configured, so the claim is vacuous in exactly the case it should be.
+-/
+private theorem DigitsFit.of_none {cfg : Config} (h : cfg.maxNumberDigits = none)
+    (l : List Char) : DigitsFit cfg l := by
+  intro k hk
+  rw [h] at hk
+  cases hk
+
+/--
+Whitespace keeps the digit limit. It is crossed between nearly every pair of tokens, so this is
+the step most often taken in carrying the limit through the machine.
+
+`hw : Ws a b` and `h : DigitsFit cfg a`; the conclusion is `DigitsFit cfg b`. It is
+`Spec.NumbersFit.of_ws` under each configured limit.
+-/
+private theorem DigitsFit.of_ws {cfg : Config} {a b : List Char} (h : DigitsFit cfg a)
+    (hw : Spec.Ws a b) : DigitsFit cfg b :=
+  fun k hk => (h k hk).of_ws hw
+
+/--
+A plain character keeps the digit limit. The structural characters and the letters of the
+literals are crossed this way.
+
+`h : DigitsFit cfg (c :: l)` and `hc` says `c` is plain; the conclusion is `DigitsFit cfg l`. It
+is `Spec.NumbersFit.of_plain` under each configured limit.
+-/
+private theorem DigitsFit.of_plain {cfg : Config} {c : Char} {l : List Char}
+    (h : DigitsFit cfg (c :: l)) (hc : Spec.isPlain c = true) : DigitsFit cfg l :=
+  fun k hk => (h k hk).of_plain hc
+
+/--
+A stretch of plain characters keeps the digit limit. The literals `null`, `true` and `false` are
+crossed this way, all their letters at once.
+
+`h : DigitsFit cfg (pre ++ l)` and `hp` says every character of `pre` is plain; the conclusion is
+`DigitsFit cfg l`. It is `Spec.NumbersFit.of_plains` under each configured limit.
+-/
+private theorem DigitsFit.of_plains {cfg : Config} {pre l : List Char}
+    (h : DigitsFit cfg (pre ++ l)) (hp : ∀ c ∈ pre, Spec.isPlain c = true) : DigitsFit cfg l :=
+  fun k hk => (h k hk).of_plains hp
+
+/--
+A string keeps the digit limit. Its characters may include digits, but they are not a number,
+and this is where the machine passes over them.
+
+`h : DigitsFit cfg l` and `hs : Str l v t`; the conclusion is `DigitsFit cfg t`. It is
+`Spec.NumbersFit.of_str` under each configured limit.
+-/
+private theorem DigitsFit.of_str {cfg : Config} {l : List Char} {v : String} {t : List Char}
+    (h : DigitsFit cfg l) (hs : Spec.Str l v t) : DigitsFit cfg t :=
+  fun k hk => (h k hk).of_str hs
+
+/--
+A number in text that keeps the digit limit is within it, and what follows keeps it too. It is
+what supplies `number_complete` with the bound its scanner tests.
+
+`h : DigitsFit cfg l`, `hn : Num l n t` and `hft : Follows t`. The first conjunct carries the
+limit on past the number; the second bounds the digits of the characters it takes under each
+configured limit, which is the form `number_complete` asks for. Both are
+`Spec.NumbersFit.of_num`.
+-/
+private theorem DigitsFit.of_num {cfg : Config} {l : List Char} {n : Number} {t : List Char}
+    (h : DigitsFit cfg l) (hn : Spec.Num l n t) (hft : Spec.Follows t) :
+    DigitsFit cfg t ∧ ∀ k, cfg.maxNumberDigits = some k → ∀ tok, l = tok ++ t →
+      Spec.significandDigits tok ≤ k ∧ Spec.exponentDigits tok ≤ k :=
+  ⟨fun k hk => ((h k hk).of_num hn hft).1, fun k hk => ((h k hk).of_num hn hft).2⟩
+
 private def ValueComplete (cfg : Config) (p : s.Pos) : Prop :=
   ∀ (depth : Nat) (stack : List Frame) (l : List Char) (v j : Json) (t r : List Char),
     remaining p = l → Spec.NoWs l → Spec.Value l v t → Spec.Follows t → Closes stack v t j r →
       StackSeenOk stack → (cfg.duplicateKeys = .allow ∨ UniqueKeys j) → depth = stack.length →
-        (∀ limit, cfg.maxDepth = some limit → Json.depth j ≤ limit) →
+        (∀ limit, cfg.maxDepth = some limit → Json.depth j ≤ limit) → DigitsFit cfg l →
           ∃ rp, value cfg p depth stack = .ok (j, rp) ∧ Spec.Ws (remaining rp) r
 
 private def ContinueComplete (cfg : Config) (p : s.Pos) : Prop :=
@@ -1646,7 +1741,8 @@ private def ContinueComplete (cfg : Config) (p : s.Pos) : Prop :=
     Spec.Ws (remaining p) t → Closes stack v t j r → StackSeenOk stack →
       (cfg.duplicateKeys = .allow ∨ UniqueKeys j) → depth = stack.length →
         (∀ limit, cfg.maxDepth = some limit → Json.depth j ≤ limit) →
-          ∃ rp, continueWith cfg v p depth stack = .ok (j, rp) ∧ Spec.Ws (remaining rp) r
+          DigitsFit cfg (remaining p) →
+            ∃ rp, continueWith cfg v p depth stack = .ok (j, rp) ∧ Spec.Ws (remaining rp) r
 
 private def MemberComplete (cfg : Config) (p : s.Pos) : Prop :=
   ∀ (depth : Nat) (fields : Array (String × Json)) (seen : Std.HashSet String)
@@ -1656,7 +1752,7 @@ private def MemberComplete (cfg : Config) (p : s.Pos) : Prop :=
       Closes stack (.obj (fields ++ (m :: ms).toArray)) t j r →
         SeenOk (fieldNames fields) seen → StackSeenOk stack →
           (cfg.duplicateKeys = .allow ∨ UniqueKeys j) → depth = stack.length + 1 →
-            (∀ limit, cfg.maxDepth = some limit → Json.depth j ≤ limit) →
+            (∀ limit, cfg.maxDepth = some limit → Json.depth j ≤ limit) → DigitsFit cfg l →
               ∃ rp, member cfg p depth fields seen stack = .ok (j, rp) ∧ Spec.Ws (remaining rp) r
 
 /--
@@ -1665,17 +1761,18 @@ frames. `value`, `continueWith` and `member` call one another, so none can be de
 this is the statement provable of all three together, and the entry points below are its
 instances.
 
-`hdig` turns the digit limit off, without which a long significand would be refused. `n` bounds
-the bytes remaining and the induction runs on `n`, every call being made at a strictly later
-position. Each conjunct takes a derivation of what the text holds, a `Closes` saying what the
-frames still owe, and the four conditions that keep the machine from refusing: `StackSeenOk`, so
-the duplicate test is honest; either duplicates allowed or the returned value key-unique; the
-depth counter equal to the number of frames; and the returned value within any configured nesting
-limit. Each conclusion produces the position the machine stops at, with `j` returned and
+`n` bounds the bytes remaining and the induction runs on `n`, every call being made at a
+strictly later position. Each conjunct takes a derivation of what the text holds, a `Closes`
+saying what the frames still owe, and the five conditions that keep the machine from refusing:
+`StackSeenOk`, so the duplicate test is honest; either duplicates allowed or the returned value
+key-unique; the depth counter equal to the number of frames; the returned value within any
+configured nesting limit; and `DigitsFit`, every number from here to the end of the text within
+any configured digit limit. The last is stated of all the text remaining rather than of the value
+being read, because the digits of a number are a property of how it is written. Each conclusion produces the position the machine stops at, with `j` returned and
 `Spec.Ws (remaining rp) r` rather than an equality, because a token in the grammar carries the
 whitespace after it while the scanner passes over that only when it next looks.
 -/
-private theorem machine_complete {cfg : Config} (hdig : cfg.maxNumberDigits = none) :
+private theorem machine_complete {cfg : Config} :
     ∀ (n : Nat) (p : s.Pos), p.remainingBytes ≤ n →
       ValueComplete cfg p ∧ ContinueComplete cfg p ∧ MemberComplete cfg p := by
   intro n
@@ -1683,7 +1780,7 @@ private theorem machine_complete {cfg : Config} (hdig : cfg.maxNumberDigits = no
   | ind n ih =>
     intro p hp
     refine ⟨?_, ?_, ?_⟩
-    · intro depth stack l v j t r hl hnw hv hft hcl hss hok hlen hfit
+    · intro depth stack l v j t r hl hnw hv hft hcl hss hok hlen hfit hnf
       cases hv with
       | null =>
         obtain ⟨q, hc, hq⟩ := step_of_remaining hl
@@ -1695,6 +1792,7 @@ private theorem machine_complete {cfg : Config} (hdig : cfg.maxNumberDigits = no
           omega
         obtain ⟨rp, hres, hws⟩ := (ih _ hlt e.pos (Nat.le_refl _)).2.1 .null j depth stack t r
           (by rw [hep]; exact Spec.Ws.nil) hcl hss hok hlen hfit
+          (by rw [hep]; exact hnf.of_plains (pre := ['n', 'u', 'l', 'l']) (by decide))
         exact ⟨rp, by rw [value_null hc hex]; exact hres, hws⟩
       | true_ =>
         obtain ⟨q, hc, hq⟩ := step_of_remaining hl
@@ -1707,6 +1805,7 @@ private theorem machine_complete {cfg : Config} (hdig : cfg.maxNumberDigits = no
         obtain ⟨rp, hres, hws⟩ :=
           (ih _ hlt e.pos (Nat.le_refl _)).2.1 (.bool true) j depth stack t r
             (by rw [hep]; exact Spec.Ws.nil) hcl hss hok hlen hfit
+            (by rw [hep]; exact hnf.of_plains (pre := ['t', 'r', 'u', 'e']) (by decide))
         exact ⟨rp, by rw [value_true hc hex]; exact hres, hws⟩
       | false_ =>
         obtain ⟨q, hc, hq⟩ := step_of_remaining hl
@@ -1719,6 +1818,7 @@ private theorem machine_complete {cfg : Config} (hdig : cfg.maxNumberDigits = no
         obtain ⟨rp, hres, hws⟩ :=
           (ih _ hlt e.pos (Nat.le_refl _)).2.1 (.bool false) j depth stack t r
             (by rw [hep]; exact Spec.Ws.nil) hcl hss hok hlen hfit
+            (by rw [hep]; exact hnf.of_plains (pre := ['f', 'a', 'l', 's', 'e']) (by decide))
         exact ⟨rp, by rw [value_false hc hex]; exact hres, hws⟩
       | str hs =>
         obtain ⟨q, res, hc, hstr, hval, hpos⟩ := str_complete hl hs
@@ -1729,17 +1829,20 @@ private theorem machine_complete {cfg : Config} (hdig : cfg.maxNumberDigits = no
         obtain ⟨rp, hres, hws⟩ :=
           (ih _ hlt res.pos (Nat.le_refl _)).2.1 (.str res.value) j depth stack t r
             (by rw [hpos]; exact Spec.Ws.nil) (by rw [hval]; exact hcl) hss hok hlen hfit
+            (by rw [hpos]; exact hnf.of_str hs)
         exact ⟨rp, by rw [value_str hc hstr]; exact hres, hws⟩
       | num hn =>
         obtain ⟨c, u, hcu, hcd⟩ := Spec.num_head hn
         obtain ⟨q, hc, -⟩ := step_of_remaining (hl.trans hcu)
-        obtain ⟨rn, hnum, hnv, hnp⟩ := number_complete (by rw [hl]; exact hn) hft hdig
+        obtain ⟨rn, hnum, hnv, hnp⟩ := number_complete (by rw [hl]; exact hn) hft
+          (by rw [hl]; exact (hnf.of_num hn hft).2)
         have hlt : rn.pos.remainingBytes < n := by
           have := rn.consumed
           omega
         obtain ⟨rp, hres, hws⟩ :=
           (ih _ hlt rn.pos (Nat.le_refl _)).2.1 (.num rn.value) j depth stack t r
             (by rw [hnp]; exact Spec.Ws.nil) (by rw [hnv]; exact hcl) hss hok hlen hfit
+            (by rw [hnp]; exact (hnf.of_num hn hft).1)
         refine ⟨rp, ?_, hws⟩
         rw [value_num hc ?_ hnum]
         · exact hres
@@ -1766,6 +1869,10 @@ private theorem machine_complete {cfg : Config} (hdig : cfg.maxNumberDigits = no
               obtain ⟨rp, hres, hws⟩ :=
                 (ih _ hlt after (Nat.le_refl _)).2.1 (.arr #[]) j depth stack t r
                   (by rw [hafter]; exact htrail₂) hcl hss hok hlen hfit
+                  (by
+                    rw [hafter]
+                    exact (((hnf.of_ws hlead).of_plain (by decide)).of_ws
+                      (htrail.trans hlead₂)).of_plain (by decide))
               refine ⟨rp, ?_, hws⟩
               rw [value_arr_empty hc
                 (depthExceeded_false hlen hcl hfit (by simp [Json.depth])) hb₂]
@@ -1790,6 +1897,7 @@ private theorem machine_complete {cfg : Config} (hdig : cfg.maxNumberDigits = no
                 (remaining (skipWs q).pos) v₁ j t₁ r rfl (noWs_skipWs q) hv₁
                 (elementsRest_follows hrest) (by simp only [Closes]; exact ⟨vs', t, hrest,
                   by simpa using hcl⟩) (stackSeenOk_cons trivial hss) hok (by simp [hlen]) hfit
+                (((hnf.of_ws hlead).of_plain (by decide)).of_ws (by rw [← hq]; exact ws_skipWs q))
             refine ⟨rp, ?_, hws⟩
             rw [value_arr_items hc (depthExceeded_false hlen hcl hfit (by simp [Json.depth])) hnb]
             exact hres
@@ -1813,6 +1921,10 @@ private theorem machine_complete {cfg : Config} (hdig : cfg.maxNumberDigits = no
               obtain ⟨rp, hres, hws⟩ :=
                 (ih _ hlt after (Nat.le_refl _)).2.1 (.obj #[]) j depth stack t r
                   (by rw [hafter]; exact htrail₂) hcl hss hok hlen hfit
+                  (by
+                    rw [hafter]
+                    exact (((hnf.of_ws hlead).of_plain (by decide)).of_ws
+                      (htrail.trans hlead₂)).of_plain (by decide))
               refine ⟨rp, ?_, hws⟩
               rw [value_obj_empty hc
                 (depthExceeded_false hlen hcl hfit (by simp [Json.depth])) hb₂]
@@ -1836,11 +1948,12 @@ private theorem machine_complete {cfg : Config} (hdig : cfg.maxNumberDigits = no
               (ih _ hlt (skipWs q).pos (Nat.le_refl _)).2.2 (depth + 1) #[] ∅ stack
                 (remaining (skipWs q).pos) m₁ ms' t₁ t j r rfl (noWs_skipWs q) hm₁ hrest
                 (by simpa using hcl) seenOk_empty hss hok (by simp [hlen]) hfit
+                (((hnf.of_ws hlead).of_plain (by decide)).of_ws (by rw [← hq]; exact ws_skipWs q))
             refine ⟨rp, ?_, hws⟩
             rw [value_obj_members hc
               (depthExceeded_false hlen hcl hfit (by simp [Json.depth])) hnb]
             exact hres
-    · intro v j depth stack t r hws hcl hss hok hlen hfit
+    · intro v j depth stack t r hws hcl hss hok hlen hfit hnf
       cases stack with
       | nil =>
         simp only [Closes] at hcl
@@ -1866,6 +1979,7 @@ private theorem machine_complete {cfg : Config} (hdig : cfg.maxNumberDigits = no
                 (ih _ hlt after (Nat.le_refl _)).2.1 (.arr (elems.push v)) j (depth - 1) outer t' r
                   (by rw [hafter]; exact htrail) (by simpa using hcl₂) (stackSeenOk_tail hss) hok
                   (by simp only [List.length_cons] at hlen; omega) hfit
+                  (by rw [hafter]; exact (hnf.of_ws (hws.trans hlead)).of_plain (by decide))
               exact ⟨rp, by rw [continueWith_arr_close hb]; exact hres, hwsr⟩
           | @more _ t₁ t₂ v₂ vs' _ hsep hv hrest₂ =>
             cases hsep with
@@ -1888,6 +2002,8 @@ private theorem machine_complete {cfg : Config} (hdig : cfg.maxNumberDigits = no
                   (by simp only [Closes]; exact ⟨vs', t', hrest₂, by simpa using hcl₂⟩)
                   (stackSeenOk_cons trivial (stackSeenOk_tail hss)) hok
                   (by simp only [List.length_cons] at hlen ⊢; omega) hfit
+                  (((hnf.of_ws (hws.trans hlead)).of_plain (by decide)).of_ws
+                    (by rw [← hafter]; exact ws_skipWs after))
               exact ⟨rp, by rw [continueWith_arr_sep hb]; exact hres, hwsr⟩
         | obj fields seen name =>
           simp only [Closes] at hcl
@@ -1908,6 +2024,7 @@ private theorem machine_complete {cfg : Config} (hdig : cfg.maxNumberDigits = no
                   outer t' r (by rw [hafter]; exact htrail) (by simpa using hcl₂)
                   (stackSeenOk_tail hss) hok
                   (by simp only [List.length_cons] at hlen; omega) hfit
+                  (by rw [hafter]; exact (hnf.of_ws (hws.trans hlead)).of_plain (by decide))
               exact ⟨rp, by rw [continueWith_obj_close hb]; exact hres, hwsr⟩
           | @more _ t₁ t₂ m₂ ms' _ hsep hm hrest₂ =>
             cases hsep with
@@ -1932,8 +2049,11 @@ private theorem machine_complete {cfg : Config} (hdig : cfg.maxNumberDigits = no
                     simp only [FrameSeenOk] at hf
                     simpa using hf)
                   (stackSeenOk_tail hss) hok (by simp only [List.length_cons] at hlen; omega) hfit
+                  (((hnf.of_ws (hws.trans hlead)).of_plain (by decide)).of_ws
+                    (by rw [← hafter]; exact ws_skipWs after))
               exact ⟨rp, by rw [continueWith_obj_sep hb]; exact hres, hwsr⟩
     · intro depth fields seen stack l m ms t₁ t j r hl hnw hm hrest hcl hso hss hok hlen hfit
+        hnf
       cases hm with
       | @mk _ s₂ s₃ k v _ hstr hsep hv =>
         obtain ⟨q, res, hc, hs, hval, hpos⟩ := str_complete hl hstr
@@ -1960,6 +2080,8 @@ private theorem machine_complete {cfg : Config} (hdig : cfg.maxNumberDigits = no
               (stackSeenOk_cons
                 (show SeenOk (fieldNames fields ++ [res.value]) (seen.insert res.value) from
                   seenOk_insert hso) hss) hok (by simp only [List.length_cons]; omega) hfit
+              ((((hnf.of_str hstr).of_ws hlead).of_plain (by decide)).of_ws
+                (by rw [← hafter]; exact ws_skipWs after))
           have hdup : (cfg.duplicateKeys == .reject && seen.contains res.value) = false := by
             rcases hok with hallow | hu
             · simp [hallow]
@@ -2011,29 +2133,34 @@ private theorem head_ne_bom {l : List Char} {j : Json} (h : Spec.Text l j) {c : 
 
 /--
 Whatever the grammar derives from the text at `start`, the machine reads, and returns as the value
-the grammar gives it. Refusing a repeated name is a restriction of the grammar rather than a
-defect, so the strict reading is covered too, on the values whose names are distinct.
+the grammar gives it, provided its numbers are within the digit limit. Refusing a repeated name or
+a long number is a restriction of the grammar rather than a defect, so the strict reading is
+covered too, on the text that keeps within it.
 
-`hdig` turns the digit limit off, `hkeys` asks either that repeated names be allowed or that `j`
-have none, and `hdepth` asks that `j` fit within any configured nesting limit; each of the three
-answers to a setting that refuses legal text by design, and the last holds with nothing to prove
-exactly when no limit is set. `h` is the `Text` derivation. The conclusion says both that the
-parse succeeds and that it returns `j`. `machine_complete` is applied with an empty stack, where
-`Closes` is trivial and `StackSeenOk` has nothing to check, and `skipWs_complete` then closes the
-gap between where the machine stopped and the empty remainder `Text` demands.
+`hdig` asks that every number in the text have at most `k` digits in its significand and in its
+exponent, whatever `k` the configuration sets; `hkeys` asks either that repeated names be allowed
+or that `j` have none; and `hdepth` asks that `j` fit within any configured nesting limit. Each of
+the three answers to a setting that refuses legal text by design, and the first and last hold
+with nothing to prove exactly when no limit is set. `h` is the `Text` derivation. The conclusion
+says both that the parse succeeds and that it returns `j`. `machine_complete` is applied with an
+empty stack, where `Closes` is trivial and `StackSeenOk` has nothing to check, the digit limit
+being carried past the leading whitespace by `DigitsFit.of_ws`, and `skipWs_complete` then closes
+the gap between where the machine stopped and the empty remainder `Text` demands.
 -/
-theorem parseFrom_complete {cfg : Config} (hdig : cfg.maxNumberDigits = none) {start : s.Pos}
-    {j : Json} (hkeys : cfg.duplicateKeys = .allow ∨ UniqueKeys j)
+theorem parseFrom_complete_of_fits {cfg : Config} {start : s.Pos} {j : Json}
+    (hdig : ∀ k, cfg.maxNumberDigits = some k → Spec.NumbersFit k (remaining start))
+    (hkeys : cfg.duplicateKeys = .allow ∨ UniqueKeys j)
     (hdepth : ∀ limit, cfg.maxDepth = some limit → Json.depth j ≤ limit)
     (h : Spec.Text (remaining start) j) : parseFrom cfg start = .ok j := by
   obtain ⟨s₁, s₂, hws, hv, hend⟩ := h
   have hshift : Spec.Ws s₁ (remaining (skipWs start).pos) :=
     Spec.Ws.to_noWs hws (ws_skipWs start) (noWs_skipWs start)
   obtain ⟨rp, hres, hwsr⟩ :=
-    (machine_complete hdig (skipWs start).pos.remainingBytes (skipWs start).pos
+    (machine_complete (skipWs start).pos.remainingBytes (skipWs start).pos
         (Nat.le_refl _)).1 0 [] (remaining (skipWs start).pos) j j s₂ s₂ rfl (noWs_skipWs start)
       (Spec.value_ws hshift hv) (Spec.follows_of_ws hend) (by simp [Closes])
       (fun f hf => absurd hf (by simp)) hkeys rfl hdepth
+      (DigitsFit.of_ws hdig (ws_skipWs start))
   have hnil : remaining (skipWs rp).pos = [] :=
     skipWs_complete (hwsr.trans hend) (fun c t hct => absurd hct (by simp))
   have hstep : step? (skipWs rp).pos = none := by
@@ -2044,6 +2171,21 @@ theorem parseFrom_complete {cfg : Config} (hdig : cfg.maxNumberDigits = none) {s
       rw [remaining_step hs] at hnil
       exact absurd hnil (by simp)
   simp only [parseFrom, hres, hstep]
+
+/--
+With the digit limit off, whatever the grammar derives from the text at `start`, the machine reads
+as the value the grammar gives it. It is the form for a reader that sets no limit, which then has
+nothing to show about the text's numbers.
+
+`hdig` turns the digit limit off, and `hkeys`, `hdepth` and `h` are as in
+`parseFrom_complete_of_fits`. The conclusion is the same. It is that theorem, with
+`DigitsFit.of_none` supplying its digit hypothesis vacuously.
+-/
+theorem parseFrom_complete {cfg : Config} (hdig : cfg.maxNumberDigits = none) {start : s.Pos}
+    {j : Json} (hkeys : cfg.duplicateKeys = .allow ∨ UniqueKeys j)
+    (hdepth : ∀ limit, cfg.maxDepth = some limit → Json.depth j ≤ limit)
+    (h : Spec.Text (remaining start) j) : parseFrom cfg start = .ok j :=
+  parseFrom_complete_of_fits (DigitsFit.of_none hdig _) hkeys hdepth h
 
 /--
 The parser never skips a byte order mark in text the grammar derives, so the entry point is the
@@ -2081,6 +2223,28 @@ theorem parse_complete {s : String} {cfg : Config} {j : Json}
     (h : Spec.TextOf s j) : parse s cfg = .ok j := by
   rw [parse_eq_parseFrom h]
   exact parseFrom_complete hdig hkeys hdepth (by rw [remaining_startPos]; exact h)
+
+/--
+No false rejects under a digit limit: text the grammar derives whose numbers fit the limit is
+read, and read as the value the grammar gives it. With `numbersFit_parse`, which says nothing
+accepted breaks the limit, this settles what a limited reader does with every text the grammar
+derives: it refuses exactly those with a number over the limit.
+
+`hdig` asks that every number in `s` have at most `k` digits in its significand and at most `k` in
+its exponent, whatever `k` the configuration sets, and holds with nothing to prove when none is
+set; the digits a string holds are not counted, `Spec.NumbersFit` stepping over strings whole.
+It is not vacuous: `numbersFit_parse` shows it holds of every text a limited parse accepts.
+`hkeys`, `hdepth` and `h` are as in `parse_complete`, and so is the conclusion. It is
+`parse_eq_parseFrom` followed by `parseFrom_complete_of_fits` at the string's start.
+-/
+theorem parse_complete_of_fits {s : String} {cfg : Config} {j : Json}
+    (hdig : ∀ k, cfg.maxNumberDigits = some k → Spec.NumbersFit k s.toList)
+    (hkeys : cfg.duplicateKeys = .allow ∨ UniqueKeys j)
+    (hdepth : ∀ limit, cfg.maxDepth = some limit → Json.depth j ≤ limit)
+    (h : Spec.TextOf s j) : parse s cfg = .ok j := by
+  rw [parse_eq_parseFrom h]
+  exact parseFrom_complete_of_fits (by rw [remaining_startPos]; exact hdig) hkeys hdepth
+    (by rw [remaining_startPos]; exact h)
 
 /--
 On text the grammar derives, what the parser returns is settled before it is run. That is what
@@ -2135,5 +2299,24 @@ theorem parseBytes_complete {b : ByteArray} {cfg : Config} {text : String} {j : 
     parseBytes b cfg = .ok j := by
   simp only [parseBytes, hb]
   exact parse_complete hdig hkeys hdepth h
+
+/--
+Bytes that decode to text the grammar derives, with its numbers within the digit limit, are read,
+and read as the value the grammar gives it. It is `parse_complete_of_fits` with the decoding step
+in front, as `parseBytes_complete` is for the reader with no limit.
+
+`hdig` asks that every number in the decoded `text` fit whatever limit `k` is configured, and
+`hkeys`, `hdepth`, `hb` and `h` are as in `parseBytes_complete`. The conclusion says the parse
+succeeds and returns `j`. The limit is stated of the decoded text because that is where numbers
+are; a byte sequence has none until it is decoded.
+-/
+theorem parseBytes_complete_of_fits {b : ByteArray} {cfg : Config} {text : String} {j : Json}
+    (hdig : ∀ k, cfg.maxNumberDigits = some k → Spec.NumbersFit k text.toList)
+    (hkeys : cfg.duplicateKeys = .allow ∨ UniqueKeys j)
+    (hdepth : ∀ limit, cfg.maxDepth = some limit → Json.depth j ≤ limit)
+    (hb : String.fromUTF8? b = some text) (h : Spec.TextOf text j) :
+    parseBytes b cfg = .ok j := by
+  simp only [parseBytes, hb]
+  exact parse_complete_of_fits hdig hkeys hdepth h
 
 end Json.Parser

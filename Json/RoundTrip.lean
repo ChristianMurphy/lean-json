@@ -60,4 +60,39 @@ theorem parse_pretty (hdig : cfg.maxNumberDigits = none)
     (indent : Nat) : parse (pretty j indent) cfg = .ok j :=
   Parser.parse_complete hdig hkeys hdepth (Printer.textOf_pretty h indent)
 
+/--
+Compact output is read back as the value it was printed from under a digit limit, provided the
+numbers it prints fit that limit. The limit is on by default, so this is the round trip a caller
+who keeps the default settings relies on.
+
+`hdig` asks that every number in `compress j` have at most `k` digits in its significand and at
+most `k` in its exponent, whatever `k` the configuration sets. It is stated of the printed text,
+not of `j`, because the digits a number is written with are the printer's choice: it pads with
+zeros up to a point and then switches to an exponent. That keeps the statement exact, refusing no
+value the parser would read, and true of the printer whatever layout it uses. `hkeys`, `hdepth`
+and `h` are as in `parse_compress`, and so is the conclusion.
+-/
+theorem parse_compress_of_fits
+    (hdig : ∀ k, cfg.maxNumberDigits = some k → Spec.NumbersFit k (compress j).toList)
+    (hkeys : cfg.duplicateKeys = .allow ∨ UniqueKeys j)
+    (hdepth : ∀ limit, cfg.maxDepth = some limit → depth j ≤ limit) (h : CanonicalNumbers j) :
+    parse (compress j) cfg = .ok j :=
+  Parser.parse_complete_of_fits hdig hkeys hdepth (Printer.textOf_compress h)
+
+/--
+Indented output is read back as the value it was printed from under a digit limit, provided the
+numbers it prints fit that limit. It is the indented counterpart of `parse_compress_of_fits`.
+
+`hdig` asks that every number in `pretty j indent` fit whatever limit `k` is configured; the
+whitespace `pretty` adds holds no digits, but it is stated of the indented text all the same,
+since that is the text being read. `hkeys`, `hdepth`, `h` and `indent` are as in `parse_pretty`,
+and so is the conclusion.
+-/
+theorem parse_pretty_of_fits {indent : Nat}
+    (hdig : ∀ k, cfg.maxNumberDigits = some k → Spec.NumbersFit k (pretty j indent).toList)
+    (hkeys : cfg.duplicateKeys = .allow ∨ UniqueKeys j)
+    (hdepth : ∀ limit, cfg.maxDepth = some limit → depth j ≤ limit) (h : CanonicalNumbers j) :
+    parse (pretty j indent) cfg = .ok j :=
+  Parser.parse_complete_of_fits hdig hkeys hdepth (Printer.textOf_pretty h indent)
+
 end Json

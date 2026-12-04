@@ -3,6 +3,7 @@
 ## [Unreleased]
 
 * Breaking: deriving a codec now refuses a type whose fields would share a JSON name, such as `x` and `x?`, rather than writing an object with a repeated name.
+* Theorems characterising `maxNumberDigits` exactly: completeness and the round trip hold under the limit for text whose numbers fit it, and nothing accepted breaks it.
 
 ## [0.4.0] - 2026-11-23
 

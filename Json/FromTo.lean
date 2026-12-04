@@ -18,13 +18,15 @@ universe u v
 /-!
 Encoding to and decoding from `Json`.
 
-A decoder returns `Except String α`, and the message is written for a person to read. `none` is
-`null` and `some a` is whatever `a` is, so `Option (Option α)` does not round trip, as in every
-library that makes that choice. `USize` and `UInt64` are written as decimal strings, a JavaScript
-number holding integers exactly only to `2 ^ 53 - 1`.
+A decoder returns `Except DecodeError α`, which records every problem it found, each at its path
+within the value: the containers here decode all of their elements whatever happens to one of
+them, and prefix each problem with where they found it. `none` is `null` and `some a` is whatever
+`a` is, so `Option (Option α)` does not round trip, as in every library that makes that choice.
+`USize` and `UInt64` are written as decimal strings, a JavaScript number holding integers exactly
+only to `2 ^ 53 - 1`.
 
 The handlers for `deriving ToJson, FromJson` are in the companion package, which is where the
-frontend may be imported. What they generate calls the helpers at the end of this file.
+frontend may be imported. What they generate calls the helpers in this file.
 -/
 
 /-- Types that can be encoded as JSON. -/
@@ -33,10 +35,28 @@ class ToJson (α : Type u) where
 
 /-- Types that can be decoded from JSON. -/
 class FromJson (α : Type u) where
-  fromJson? : Json → Except String α
+  fromJson? : Json → Except DecodeError α
 
 export ToJson (toJson)
 export FromJson (fromJson?)
+
+/-! ## Decoding inside containers
+
+A derived decoder reaches a recursive position through a function it is in the middle of
+defining, so it cannot go through an instance. These take the element's decoder as an argument,
+and the instances for containers are them applied to `fromJson?`.
+-/
+
+def arrayOf? (decode : Json → Except DecodeError α) : Json → Except DecodeError (Array α)
+  | arr elems => DecodeError.each decode elems
+  | _ => .error (.wrongType "an array")
+
+def listOf? (decode : Json → Except DecodeError α) (j : Json) : Except DecodeError (List α) :=
+  Array.toList <$> arrayOf? decode j
+
+def optionOf? (decode : Json → Except DecodeError α) : Json → Except DecodeError (Option α)
+  | null => .ok none
+  | j => some <$> decode j
 
 /-! ## Values that carry structure -/
 
@@ -50,10 +70,10 @@ def Structured.toJson : Structured → Json
   | .arr elems => .arr elems
   | .obj fields => .obj fields
 
-def Structured.fromJson? : Json → Except String Structured
+def Structured.fromJson? : Json → Except DecodeError Structured
   | .arr elems => .ok (.arr elems)
   | .obj fields => .ok (.obj fields)
-  | _ => .error "expected an array or an object"
+  | _ => .error (.wrongType "an array or an object")
 
 instance : ToJson Structured := ⟨Structured.toJson⟩
 instance : FromJson Structured := ⟨Structured.fromJson?⟩
@@ -82,7 +102,7 @@ instance : ToJson Unit := ⟨fun _ => obj #[]⟩
 instance : FromJson Unit := ⟨fun j =>
   match j with
   | obj #[] => .ok ()
-  | _ => .error "expected an empty object"⟩
+  | _ => .error (.wrongType "an empty object")⟩
 
 instance : ToJson Empty := ⟨nofun⟩
 instance : FromJson Empty := ⟨fun _ => .error "Empty has no values to decode into"⟩
@@ -95,15 +115,13 @@ instance : FromJson System.FilePath := ⟨fun j => System.FilePath.mk <$> getStr
 
 def arrayToJson [ToJson α] (a : Array α) : Json := arr (a.map toJson)
 
-def arrayFromJson? [FromJson α] : Json → Except String (Array α)
-  | arr elems => elems.mapM fromJson?
-  | _ => .error "expected an array"
+def arrayFromJson? [FromJson α] : Json → Except DecodeError (Array α) := arrayOf? fromJson?
 
 instance [ToJson α] : ToJson (Array α) := ⟨arrayToJson⟩
 instance [FromJson α] : FromJson (Array α) := ⟨arrayFromJson?⟩
 
 instance [ToJson α] : ToJson (List α) := ⟨fun l => arrayToJson l.toArray⟩
-instance [FromJson α] : FromJson (List α) := ⟨fun j => Array.toList <$> arrayFromJson? j⟩
+instance [FromJson α] : FromJson (List α) := ⟨listOf? fromJson?⟩
 
 /--
 `none` is `null`, and `some a` is whatever `a` is. As in every library that makes this choice,
@@ -113,9 +131,7 @@ def optionToJson [ToJson α] : Option α → Json
   | none => null
   | some a => toJson a
 
-def optionFromJson? [FromJson α] : Json → Except String (Option α)
-  | null => .ok none
-  | j => some <$> fromJson? j
+def optionFromJson? [FromJson α] : Json → Except DecodeError (Option α) := optionOf? fromJson?
 
 instance [ToJson α] : ToJson (Option α) := ⟨optionToJson⟩
 instance [FromJson α] : FromJson (Option α) := ⟨optionFromJson?⟩
@@ -126,15 +142,14 @@ instance [ToJson α] [ToJson β] : ToJson (α × β) :=
 -- Matching a list rather than an array literal, so that the equation lemmas a proof needs are
 -- generated: `#[ja, jb]` as a pattern defeats them.
 def prodFromJson? {α : Type u} {β : Type v} [FromJson α] [FromJson β] :
-    Json → Except String (α × β)
+    Json → Except DecodeError (α × β)
   | arr elems =>
     match elems.toList with
-    | [ja, jb] => do
-      let ⟨a⟩ : ULift.{v} α := ← (fromJson? ja).map ULift.up
-      let ⟨b⟩ : ULift.{u} β := ← (fromJson? jb).map ULift.up
-      return (a, b)
-    | _ => .error "expected an array of two elements"
-  | _ => .error "expected an array of two elements"
+    | [ja, jb] =>
+      DecodeError.both (DecodeError.at? (.index 0) (fromJson? ja))
+        (DecodeError.at? (.index 1) (fromJson? jb))
+    | _ => .error (.wrongType "an array of two elements")
+  | _ => .error (.wrongType "an array of two elements")
 
 instance {α : Type u} {β : Type v} [FromJson α] [FromJson β] : FromJson (α × β) :=
   ⟨prodFromJson?⟩
@@ -159,21 +174,23 @@ def decodeNat? (s : String) (maxDigits : Nat := 1000) : Option Nat :=
       | none => none
       | some v => if '0' ≤ c && c ≤ '9' then some (v * 10 + (c.toNat - '0'.toNat)) else none
 
-def bignumFromJson? (j : Json) (maxDigits : Nat := 1000) : Except String Nat := do
+def bignumFromJson? (j : Json) (maxDigits : Nat := 1000) : Except DecodeError Nat := do
   let s ← getStr? j
   match decodeNat? s maxDigits with
   | some v => .ok v
-  | none => .error "expected a string holding a decimal numeral"
+  | none => .error (.outOfRange "a string holding a decimal numeral")
 
 instance : ToJson USize := ⟨fun v => bignumToJson v.toNat⟩
 instance : FromJson USize := ⟨fun j => do
   let n ← bignumFromJson? j
-  if h : n < USize.size then .ok (USize.ofNatLT n h) else .error "value is too large for USize"⟩
+  if h : n < USize.size then .ok (USize.ofNatLT n h)
+  else .error (.outOfRange "a value that fits in USize")⟩
 
 instance : ToJson UInt64 := ⟨fun v => bignumToJson v.toNat⟩
 instance : FromJson UInt64 := ⟨fun j => do
   let n ← bignumFromJson? j
-  if h : n < UInt64.size then .ok (UInt64.ofNatLT n h) else .error "value is too large for UInt64"⟩
+  if h : n < UInt64.size then .ok (UInt64.ofNatLT n h)
+  else .error (.outOfRange "a value that fits in UInt64")⟩
 
 /--
 A finite `Float` is a number, exactly; the three values IEEE 754 has and JSON does not are the
@@ -185,12 +202,12 @@ def floatToJson (x : Float) : Json :=
   | some n => num n
   | none => str (if x.isNaN then "NaN" else if x < 0.0 then "-Infinity" else "Infinity")
 
-def floatFromJson? : Json → Except String Float
+def floatFromJson? : Json → Except DecodeError Float
   | num n => .ok n.toFloat
   | str "NaN" => .ok (0.0 / 0.0)
   | str "Infinity" => .ok (1.0 / 0.0)
   | str "-Infinity" => .ok (-1.0 / 0.0)
-  | _ => .error "expected a number, or \"NaN\", \"Infinity\" or \"-Infinity\""
+  | _ => .error (.wrongType "a number, or \"NaN\", \"Infinity\" or \"-Infinity\"")
 
 instance : ToJson Float := ⟨floatToJson⟩
 instance : FromJson Float := ⟨floatFromJson?⟩
@@ -198,19 +215,39 @@ instance : FromJson Float := ⟨floatFromJson?⟩
 instance {cmp} [ToJson α] : ToJson (Std.TreeMap String α cmp) :=
   ⟨fun m => obj (m.foldl (init := #[]) fun acc k v => acc.push (k, toJson v))⟩
 
-instance {cmp} [FromJson α] : FromJson (Std.TreeMap String α cmp) := ⟨fun j => do
-  let fields ← getObj? j
-  fields.foldlM (init := ∅) fun m (k, v) => return m.insert k (← fromJson? v)⟩
+instance {cmp} [FromJson α] : FromJson (Std.TreeMap String α cmp) := ⟨fun j =>
+  match getObj? j with
+  | .error e => .error e
+  | .ok fields =>
+    fields.foldl (init := .ok ∅) fun acc (k, v) =>
+      DecodeError.accumulate acc (DecodeError.at? (.field k) (fromJson? v)) fun m a => m.insert k a⟩
 
 /-! ## Helpers -/
 
-def toStructured? [ToJson α] (v : α) : Except String Structured := fromJson? (toJson v)
+def toStructured? [ToJson α] (v : α) : Except DecodeError Structured := fromJson? (toJson v)
 
-/-- The field named `k`, decoded. A missing field decodes `null`, which an `Option` accepts. -/
-def getObjValAs? (j : Json) (α : Type u) [FromJson α] (k : String) : Except String α :=
-  fromJson? (j.getObjValD k)
+/--
+The field named `name` among `fields`, decoded, with any problem reported under its name. A
+missing field is decoded from `null` instead, which is how an `Option` reads an absent field as
+`none`; where `null` will not do either, the field is reported missing, not as a wrong `null`.
+-/
+def field? (decode : Json → Except DecodeError α) (fields : Array (String × Json))
+    (name : String) : Except DecodeError α :=
+  match findLast? fields name with
+  | some v => DecodeError.at? (.field name) (decode v)
+  | none =>
+    match decode null with
+    | .ok a => .ok a
+    | .error _ => .error (DecodeError.missing.under (.field name))
 
-def setObjValAs? (j : Json) {α : Type u} [ToJson α] (k : String) (v : α) : Except String Json :=
+/-- The field named `k`, decoded, as `field?` reads it. -/
+def getObjValAs? (j : Json) (α : Type u) [FromJson α] (k : String) : Except DecodeError α :=
+  match j with
+  | obj fields => field? fromJson? fields k
+  | _ => .error (.wrongType "an object")
+
+def setObjValAs? (j : Json) {α : Type u} [ToJson α] (k : String) (v : α) :
+    Except DecodeError Json :=
   j.setObjVal? k (toJson v)
 
 /-- A field to include only when it has a value, for building objects out of optional parts. -/
@@ -224,57 +261,42 @@ def getTag? : Json → Option String
   | obj fields => if fields.size == 1 then fields[0]?.map Prod.fst else none
   | _ => none
 
-/--
-The fields of an encoded constructor whose tag is already known, which is what a derived
-decoder needs once it has dispatched on the tag.
--/
-def parseCtorFields (j : Json) (tag : String) (nFields : Nat)
-    (fieldNames? : Option (Array String)) : Except String (Array Json) := do
-  let payload ← j.getObjVal? tag
-  match fieldNames? with
-  | some names => names.mapM payload.getObjVal?
-  | none =>
-    if nFields == 1 then
-      .ok #[payload]
-    else
-      let fields ← payload.getArr?
-      if fields.size == nFields then .ok fields
-      else .error s!"expected {nFields} fields, got {fields.size}"
-
-/-- As `parseCtorFields`, but also handling a constructor with no arguments, encoded as its name. -/
-def parseTagged (j : Json) (tag : String) (nFields : Nat)
-    (fieldNames? : Option (Array String)) : Except String (Array Json) :=
-  if nFields == 0 then do
-    let s ← j.getStr?
-    if s == tag then .ok #[] else .error s!"expected the tag {tag}, got {s}"
-  else
-    parseCtorFields j tag nFields fieldNames?
-
-
 /-! ## What a derived codec needs
 
-A derived decoder reaches its constructor's fields by position, and reaches a recursive position
-through a function it is in the middle of defining, so neither can go through an instance. These
-are what it calls instead.
+A constructor is written as its name when it has no fields, and otherwise as an object of one
+field, its name, holding them. These read those shapes back once the decoder has dispatched on the
+name.
 -/
 
-/-- The `i`th of a constructor's fields, without the panic that indexing carries. -/
-def ctorField? (fields : Array Json) (i : Nat) : Except String Json :=
-  match fields[i]? with
-  | some j => .ok j
-  | none => .error s!"expected more than {i} fields, got {fields.size}"
+/-- A constructor with no fields: the string `tag` and nothing else. -/
+def tagOnly? (j : Json) (tag : String) : Except DecodeError Unit :=
+  match j with
+  | str s => if s == tag then .ok () else .error (.wrongType s!"the string \"{tag}\"")
+  | _ => .error (.wrongType s!"the string \"{tag}\"")
 
-def arrayOf? (decode : Json → Except String α) : Json → Except String (Array α)
-  | arr elems => elems.mapM decode
-  | _ => .error "expected an array"
+/-- What a constructor with fields holds: the value of the one field, named `tag`. -/
+def payload? (j : Json) (tag : String) : Except DecodeError Json :=
+  match j with
+  | obj fields =>
+    match fields[0]? with
+    | some (k, v) =>
+      if fields.size == 1 && k == tag then .ok v
+      else .error (.wrongType s!"an object of the single field \"{tag}\"")
+    | none => .error (.wrongType s!"an object of the single field \"{tag}\"")
+  | _ => .error (.wrongType s!"an object of the single field \"{tag}\"")
 
-def listOf? (decode : Json → Except String α) (j : Json) : Except String (List α) :=
-  Array.toList <$> arrayOf? decode j
+/-- Exactly `n` fields given by position, as an array. -/
+def positional? (n : Nat) : Json → Except DecodeError (Array Json)
+  | arr elems =>
+    if elems.size = n then .ok elems else .error (.wrongType s!"an array of {n} elements")
+  | _ => .error (.wrongType s!"an array of {n} elements")
 
-def optionOf? (decode : Json → Except String α) : Json → Except String (Option α)
-  | null => .ok none
-  | j => some <$> decode j
-
+/-- The field at position `i`, decoded, with any problem reported under its index. -/
+def element? (decode : Json → Except DecodeError α) (elems : Array Json) (i : Nat) :
+    Except DecodeError α :=
+  match elems[i]? with
+  | some v => DecodeError.at? (.index i) (decode v)
+  | none => .error (DecodeError.missing.under (.index i))
 
 /-! ## Round trips
 
@@ -294,7 +316,7 @@ codec without any special case being made for it.
 however deeply nested. There is no hypothesis, and none of the other round trips in this section
 is appealed to, since no value of another type is involved.
 -/
-theorem json_roundTrip (j : Json) : (fromJson? (toJson j) : Except String Json) = .ok j := rfl
+theorem json_roundTrip (j : Json) : (fromJson? (toJson j) : Except DecodeError Json) = .ok j := rfl
 
 /--
 A number encoded and decoded again is the number it was, with no normalisation on the way. A
@@ -305,7 +327,7 @@ such a value comes back as written rather than being quietly changed by the code
 the equation holds by `rfl`. Nothing inspects the mantissa or the exponent, which is why no
 canonicity hypothesis appears.
 -/
-theorem number_roundTrip (n : Number) : (fromJson? (toJson n) : Except String Number) = .ok n :=
+theorem number_roundTrip (n : Number) : (fromJson? (toJson n) : Except DecodeError Number) = .ok n :=
   rfl
 
 /--
@@ -316,7 +338,7 @@ because most of the others are conditional.
 `toJson b` wraps `b` in the `bool` constructor and `fromJson?` is `getBool?`, which unwraps it, so
 the equation holds by `rfl` for both values of `Bool`.
 -/
-theorem bool_roundTrip (b : Bool) : (fromJson? (toJson b) : Except String Bool) = .ok b := rfl
+theorem bool_roundTrip (b : Bool) : (fromJson? (toJson b) : Except DecodeError Bool) = .ok b := rfl
 
 /--
 A string encoded and decoded again is the string it was. Escaping belongs to the printer and not
@@ -326,7 +348,7 @@ between encoding and decoding.
 `toJson s` wraps `s` in the `str` constructor and `fromJson?` is `getStr?`, which unwraps it, so
 the equation holds by `rfl` for every string, whatever characters it holds.
 -/
-theorem string_roundTrip (s : String) : (fromJson? (toJson s) : Except String String) = .ok s :=
+theorem string_roundTrip (s : String) : (fromJson? (toJson s) : Except DecodeError String) = .ok s :=
   rfl
 
 /--
@@ -338,7 +360,7 @@ with no fields read back.
 all is an error rather than a unit. The equation holds by `rfl`, and there is nothing to quantify
 over, `Unit` having one value.
 -/
-theorem unit_roundTrip : (fromJson? (toJson ()) : Except String Unit) = .ok () := rfl
+theorem unit_roundTrip : (fromJson? (toJson ()) : Except DecodeError Unit) = .ok () := rfl
 
 /--
 An integer encoded and decoded again is the integer it was, whenever writing it out stays within
@@ -352,7 +374,7 @@ decoding the encoding yields `.ok i`, the integer itself rather than something n
 to it.
 -/
 theorem int_roundTrip {i : Int} (h : (Number.ofInt i).exponent ≤ 1000) :
-    (fromJson? (toJson i) : Except String Int) = .ok i := by
+    (fromJson? (toJson i) : Except DecodeError Int) = .ok i := by
   simp [toJson, fromJson?, getInt?, Number.toInt?_ofInt h]
 
 /--
@@ -366,7 +388,7 @@ rests on `Number.toNat?_ofNat`, whose one step beyond the integer case is that `
 and so survives the extra check.
 -/
 theorem nat_roundTrip {n : Nat} (h : (Number.ofNat n).exponent ≤ 1000) :
-    (fromJson? (toJson n) : Except String Nat) = .ok n := by
+    (fromJson? (toJson n) : Except DecodeError Nat) = .ok n := by
   simp [toJson, fromJson?, getNat?, Number.toNat?_ofNat h]
 
 /--
@@ -378,7 +400,7 @@ that constructor, so the equation holds by `rfl`. The instances for `α` have to
 statement to typecheck but are never called.
 -/
 theorem option_none_roundTrip {α : Type} [ToJson α] [FromJson α] :
-    (fromJson? (toJson (none : Option α)) : Except String (Option α)) = .ok none := rfl
+    (fromJson? (toJson (none : Option α)) : Except DecodeError (Option α)) = .ok none := rfl
 
 /--
 `some a` encoded and decoded again is `some a`, when `a` itself round trips and is not encoded as
@@ -392,11 +414,11 @@ without it the claim would be false rather than merely unproved. The conclusion 
 the constructor as well as the payload coming back.
 -/
 theorem option_some_roundTrip {α : Type} [ToJson α] [FromJson α]
-    (h : ∀ a : α, (fromJson? (toJson a) : Except String α) = .ok a) (a : α)
+    (h : ∀ a : α, (fromJson? (toJson a) : Except DecodeError α) = .ok a) (a : α)
     (hne : toJson a ≠ Json.null) :
-    (fromJson? (toJson (some a)) : Except String (Option α)) = .ok (some a) := by
-  show optionFromJson? (toJson a) = _
-  unfold optionFromJson?
+    (fromJson? (toJson (some a)) : Except DecodeError (Option α)) = .ok (some a) := by
+  show optionOf? fromJson? (toJson a) = _
+  unfold optionOf?
   split
   · next hnull => exact absurd hnull hne
   · simp [h a]
@@ -408,35 +430,33 @@ written as a two-element array, so this also says the decoder's shape check acce
 encoder writes, which a disagreement about arity would break.
 
 `ha` and `hb` say each component type round trips, and both are used, the decoder calling each in
-turn. The two types may live in different universes, which is why the decoder lifts each result
-through `ULift` before pairing them; the conclusion is `.ok p` for the pair itself, so neither the
-order of the components nor either of them is disturbed.
+turn, each under its index. The conclusion is `.ok p` for the pair itself, so neither the order of
+the components nor either of them is disturbed; both succeeding, `DecodeError.both` takes the
+branch that pairs them.
 -/
 theorem prod_roundTrip {α β : Type} [ToJson α] [FromJson α] [ToJson β] [FromJson β]
-    (ha : ∀ a : α, (fromJson? (toJson a) : Except String α) = .ok a)
-    (hb : ∀ b : β, (fromJson? (toJson b) : Except String β) = .ok b) (p : α × β) :
-    (fromJson? (toJson p) : Except String (α × β)) = .ok p := by
+    (ha : ∀ a : α, (fromJson? (toJson a) : Except DecodeError α) = .ok a)
+    (hb : ∀ b : β, (fromJson? (toJson b) : Except DecodeError β) = .ok b) (p : α × β) :
+    (fromJson? (toJson p) : Except DecodeError (α × β)) = .ok p := by
   obtain ⟨a, b⟩ := p
   show prodFromJson? (arr #[toJson a, toJson b]) = _
-  simp [prodFromJson?, ha a, hb b, Except.map]
-  rfl
+  simp [prodFromJson?, ha a, hb b, DecodeError.at?, Except.mapError, DecodeError.both]
 
 /--
 An array encoded and decoded again is the array it was, when its elements round trip. Encoding
-maps over the elements and decoding maps back, so what has to be shown is that a `mapM` of a
-function that always succeeds and returns its input leaves the array alone.
+maps over the elements and decoding maps back, so what has to be shown is that collecting every
+element's result, rather than stopping at the first failure, gives the elements back when none
+fails.
 
 `h` says `α` round trips, and is applied at each element. The conclusion is `.ok a` for the array
 itself, so its length and the order of its elements are part of what is claimed. The empty array
-is covered, and is the case in which `h` is never used.
+is covered, and is the case in which `h` is never used. It is `DecodeError.each_map`.
 -/
 theorem array_roundTrip {α : Type} [ToJson α] [FromJson α]
-    (h : ∀ a : α, (fromJson? (toJson a) : Except String α) = .ok a) (a : Array α) :
-    (fromJson? (toJson a) : Except String (Array α)) = .ok a := by
-  show arrayFromJson? (arrayToJson a) = _
-  simp only [arrayToJson, arrayFromJson?, Array.mapM_map, Function.comp_def, h]
-  show Array.mapM (fun x => pure x) a = pure a
-  simpa using Array.mapM_pure (m := Except String) (f := id) (xs := a)
+    (h : ∀ a : α, (fromJson? (toJson a) : Except DecodeError α) = .ok a) (a : Array α) :
+    (fromJson? (toJson a) : Except DecodeError (Array α)) = .ok a := by
+  show DecodeError.each fromJson? (a.map toJson) = _
+  exact DecodeError.each_map fun x _ => h x
 
 /--
 A list encoded and decoded again is the list it was, when its elements round trip. Lists are
@@ -448,9 +468,9 @@ decoder converts back, so the claim is `array_roundTrip` at `l.toArray`, with `A
 undoing the conversion.
 -/
 theorem list_roundTrip {α : Type} [ToJson α] [FromJson α]
-    (h : ∀ a : α, (fromJson? (toJson a) : Except String α) = .ok a) (l : List α) :
-    (fromJson? (toJson l) : Except String (List α)) = .ok l := by
-  show Array.toList <$> (fromJson? (toJson l.toArray) : Except String (Array α)) = _
+    (h : ∀ a : α, (fromJson? (toJson a) : Except DecodeError α) = .ok a) (l : List α) :
+    (fromJson? (toJson l) : Except DecodeError (List α)) = .ok l := by
+  show Array.toList <$> (fromJson? (toJson l.toArray) : Except DecodeError (Array α)) = _
   rw [array_roundTrip h l.toArray]
   rfl
 

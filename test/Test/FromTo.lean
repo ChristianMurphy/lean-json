@@ -36,14 +36,14 @@ private def decodes (name : String) (j : Json) (α : Type) [FromJson α] [BEq α
     (expected : α) : TestCase :=
   { name := name
     run :=
-      match (fromJson? j : Except String α) with
+      match (fromJson? j : Except DecodeError α) with
       | .ok v => if v == expected then pure () else throw (IO.userError s!"decoded {v}")
       | .error e => throw (IO.userError s!"failed: {e}") }
 
 private def refuses (name : String) (j : Json) (α : Type) [FromJson α] : TestCase :=
   { name := name
     run :=
-      match (fromJson? j : Except String α) with
+      match (fromJson? j : Except DecodeError α) with
       | .ok _ => throw (IO.userError "accepted")
       | .error _ => pure () }
 
@@ -57,7 +57,7 @@ def decoding : Array TestCase := #[
   { name := "an integer of five hundred digits is not refused"
     run :=
       let n : Nat := 7 ^ 600
-      match (fromJson? (toJson n) : Except String Nat) with
+      match (fromJson? (toJson n) : Except DecodeError Nat) with
       | .ok v => if v == n then pure () else throw (IO.userError "wrong value")
       | .error e => throw (IO.userError s!"failed: {e}") },
   refuses "a number is not a string" (.num 1) String,
@@ -77,17 +77,26 @@ def helpers : Array TestCase := #[
     run :=
       match getObjValAs? sample String "name" with
       | .ok v => if v == "a" then pure () else throw (IO.userError s!"got {v}")
-      | .error e => throw (IO.userError e) },
+      | .error e => throw (IO.userError (toString e)) },
   { name := "getObjValAs? reports a field of the wrong type"
     run :=
       match getObjValAs? sample Nat "name" with
       | .ok _ => throw (IO.userError "accepted a string as a natural")
-      | .error _ => pure () },
+      | .error e =>
+        if e.issues.toList.map (·.path) == [[.field "name"]] then pure ()
+        else throw (IO.userError s!"reported {e}") },
+  { name := "getObjValAs? reports an absent field as missing"
+    run :=
+      match getObjValAs? sample Nat "absent" with
+      | .ok _ => throw (IO.userError "accepted")
+      | .error e =>
+        if e.issues.toList == [⟨[.field "absent"], .missing⟩] then pure ()
+        else throw (IO.userError s!"reported {e}") },
   { name := "setObjValAs? replaces in place"
     run :=
       match setObjValAs? sample "count" (9 : Nat) with
       | .ok j => expectEq "" (compress j) "{\"name\":\"a\",\"count\":9}" |>.run
-      | .error e => throw (IO.userError e) },
+      | .error e => throw (IO.userError (toString e)) },
   expectEq "opt drops a missing field" (compress (mkObj (opt "k" (none : Option Nat)))) "{}",
   expectEq "opt keeps a present one" (compress (mkObj (opt "k" (some 1)))) "{\"k\":1}",
   expect "getTag? of a string is the string" (getTag? (.str "leaf") == some "leaf"),
@@ -95,18 +104,18 @@ def helpers : Array TestCase := #[
     (getTag? (.obj #[("mk", .null)]) == some "mk"),
   expect "getTag? of a two field object is nothing"
     (getTag? (.obj #[("a", .null), ("b", .null)]) == none),
-  expect "parseTagged reads a nullary constructor"
-    ((parseTagged (.str "leaf") "leaf" 0 none).toOption == some #[]),
-  expect "parseTagged rejects the wrong tag"
-    ((parseTagged (.str "node") "leaf" 0 none).toOption == none),
-  expect "parseTagged reads positional fields"
-    ((parseTagged (.obj #[("mk", .arr #[.num 1, .num 2])]) "mk" 2 none).toOption ==
-      some #[.num 1, .num 2]),
-  expect "parseTagged counts the fields it was promised"
-    ((parseTagged (.obj #[("mk", .arr #[.num 1])]) "mk" 2 none).toOption == none),
-  expect "parseCtorFields reads named fields"
-    ((parseCtorFields (.obj #[("mk", .obj #[("x", .num 1), ("y", .num 2)])]) "mk" 2
-      (some #["y", "x"])).toOption == some #[.num 2, .num 1]),
+  expect "tagOnly? reads a nullary constructor" ((tagOnly? (.str "leaf") "leaf").toOption == some ()),
+  expect "tagOnly? rejects the wrong tag" ((tagOnly? (.str "node") "leaf").toOption == none),
+  expect "payload? reads what the constructor holds"
+    ((payload? (.obj #[("mk", .num 1)]) "mk").toOption == some (.num 1)),
+  expect "payload? rejects a second field"
+    ((payload? (.obj #[("mk", .num 1), ("x", .null)]) "mk").toOption == none),
+  expect "positional? counts the fields it was promised"
+    ((positional? 2 (.arr #[.num 1])).toOption == none),
+  expect "element? reports a failure under its index"
+    (match element? (fromJson? (α := Nat)) #[.num 1, .str "x"] 1 with
+     | .error e => e.first.path == [.index 1]
+     | .ok _ => false),
   expect "toStructured? refuses a scalar"
     ((toStructured? (1 : Nat)).toOption == none),
   expect "toStructured? accepts an array"
@@ -121,9 +130,9 @@ is the failure mode the decimal spelling of a float would introduce. -/
 private def floatRoundTrips (name : String) (x : Float) : TestCase :=
   { name := name
     run :=
-      match (fromJson? (toJson x) : Except String Float) with
+      match (fromJson? (toJson x) : Except DecodeError Float) with
       | .ok y => if y == x then pure () else throw (IO.userError s!"got {y}, expected {x}")
-      | .error e => throw (IO.userError e) }
+      | .error e => throw (IO.userError (toString e)) }
 
 def floats : Array TestCase := #[
   floatRoundTrips "a tenth survives" 0.1,
@@ -135,9 +144,9 @@ def floats : Array TestCase := #[
   floatRoundTrips "a negative value survives" (-2.5),
   { name := "a NaN travels as a string"
     run :=
-      match (fromJson? (toJson (0.0 / 0.0 : Float)) : Except String Float) with
+      match (fromJson? (toJson (0.0 / 0.0 : Float)) : Except DecodeError Float) with
       | .ok y => if y.isNaN then pure () else throw (IO.userError s!"got {y}")
-      | .error e => throw (IO.userError e) },
+      | .error e => throw (IO.userError (toString e)) },
   floatRoundTrips "an infinity travels as a string" (1.0 / 0.0),
   floatRoundTrips "a negative infinity too" (-1.0 / 0.0),
   -- JSON has no negative zero, so the sign is not preserved. Every implementation loses it.
@@ -169,7 +178,7 @@ abbrev anyFloatRoundTrips : Prop :=
   NamedBinder "n" <| ∀ n : Nat,
     ((floatsOf n).all fun x =>
       x.isNaN || x.isInf ||
-        (fromJson? (toJson x) : Except String Float).toOption == some x) = true
+        (fromJson? (toJson x) : Except DecodeError Float).toOption == some x) = true
 
 abbrev decodeNatIsInverse : Prop :=
   NamedBinder "n" <| ∀ n : Nat, decodeNat? (toString n) == some n

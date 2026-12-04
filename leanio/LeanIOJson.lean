@@ -34,7 +34,7 @@ public def leanJsonDecode [Json.FromJson α] (s : String) : Except JsonError α 
   | .ok json =>
     match Json.fromJson? (α := α) json with
     | .ok a => .ok a
-    | .error e => .error (.semantic_error e)
+    | .error e => .error (.semantic_error (toString e))
 
 public instance [Json.ToJson α] : IntoResponse α :=
   .ofJson leanJsonRender

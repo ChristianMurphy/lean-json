@@ -211,20 +211,45 @@ where
 
 /-! ## Decoding -/
 
+/--
+`both` over the results, nested to the right, with the pattern that takes the nest apart; `none`
+when there are no results to combine.
+-/
+private meta def zipAll : List (Term × Ident) → TermElabM (Option (Term × Term))
+  | [] => return none
+  | (r, n) :: rest => do
+    match ← zipAll rest with
+    | none => return some (r, n)
+    | some (acc, pat) =>
+      return some (← `(_root_.Json.DecodeError.both $r $acc), ← `(($n, $pat)))
+
+/-- Every result combined, every failure kept, then `build` applied to the values. -/
+private meta def combine (results : Array Term) (names : Array Ident) (build : Term) :
+    TermElabM Term := do
+  match ← zipAll (results.toList.zip names.toList) with
+  | none => `(Except.ok $build)
+  | some (acc, pat) => `(Functor.map (fun $pat => $build) $acc)
+
+/-- The fields of an object, each decoded from the field its name gives. -/
+private meta def mkFieldsDecoder (indName : Name) (aux : Ident) (fuel : Ident) (source : Term)
+    (fields : Array (String × Expr)) (names : Array Ident) (build : Term) : TermElabM Term := do
+  let fieldsId := mkIdent (← mkFreshUserName `fields)
+  let v := mkIdent (← mkFreshUserName `v)
+  let results ← fields.mapM fun (name, type) => do
+    let decoded ← decodeField indName aux fuel v type
+    `(_root_.Json.field? (fun $v => $decoded) $fieldsId $(Lean.quote name))
+  let body ← combine results names build
+  `(match _root_.Json.getObj? $source with
+    | .error e => .error e
+    | .ok $fieldsId => $body)
+
 private meta def mkFromJsonBodyForStruct (indName : Name) (aux : Ident) (fuel : Ident)
     (json : Ident) : TermElabM Term := do
   let fields := getStructureFieldsFlattened (← getEnv) indName (includeSubobjectFields := false)
-  let getters : Array (TSyntax `doElem) ← fields.mapM fun field => do
-    let name := Lean.quote (← jsonFieldName field).2
-    let type ← fieldType indName field
-    let source ← `(($json).getObjValD $name)
-    let decoded ← decodeField indName aux fuel source type
-    let label := Lean.quote s!"{indName}.{field}: "
-    `(doElem| Except.mapError (fun s => $label ++ s) <| $decoded)
+  let typed ← fields.mapM fun field => do
+    return ((← jsonFieldName field).2, ← fieldType indName field)
   let names := fields.map mkIdent
-  `(do
-    $[let $names:ident ← $getters]*
-    return { $[$names:ident := $(id names)],* })
+  mkFieldsDecoder indName aux fuel json typed names (← `({ $[$names:ident := $(id names)],* }))
 
 private meta def mkFromJsonBodyForInduct (indVal : InductiveVal) (aux : Ident) (fuel : Ident)
     (json : Ident) : TermElabM Term := do
@@ -232,6 +257,7 @@ private meta def mkFromJsonBodyForInduct (indVal : InductiveVal) (aux : Ident) (
   for ctorName in indVal.ctors do
     let ctorInfo ← getConstInfoCtor ctorName
     let ctorStr := ctorName.eraseMacroScopes.getString!
+    let tag := Lean.quote ctorStr
     let alt ← forallTelescopeReducing ctorInfo.type fun xs _ => do
       let mut binders := #[]
       let mut userNames := #[]
@@ -239,41 +265,50 @@ private meta def mkFromJsonBodyForInduct (indVal : InductiveVal) (aux : Ident) (
         let x := xs[indVal.numParams + i]!
         let localDecl ← x.fvarId!.getDecl
         if !localDecl.userName.hasMacroScopes then
-          userNames := userNames.push localDecl.userName
+          userNames := userNames.push localDecl.userName.eraseMacroScopes.getString!
         binders := binders.push (mkIdent (← mkFreshUserName `a), localDecl.type)
       let names := binders.map Prod.fst
-      let namesOpt ←
-        if binders.size == userNames.size then
-          let quoted := userNames.map fun n => Lean.quote n.eraseMacroScopes.getString!
-          `(some #[$[$quoted:term],*])
-        else
-          `(none)
+      let build ← `($(mkIdent ctorName):ident $names*)
       let body ←
         if ctorInfo.numFields == 0 then
-          `(return $(mkIdent ctorName):ident)
+          `(Functor.map (fun _ => $(mkIdent ctorName):ident) (_root_.Json.tagOnly? $json $tag))
         else
-          let reads : Array (TSyntax `doElem) ← binders.mapIdxM fun i (_, type) => do
-            let source ← `(← _root_.Json.ctorField? fields $(Lean.quote i))
-            let decoded ← decodeField indVal.name aux fuel source type
-            let step ← `(Lean.Parser.Term.doExpr| $decoded:term)
-            `(doElem| let $(names[i]!):ident ← $step:doExpr)
-          `((_root_.Json.parseCtorFields $json $(Lean.quote ctorStr)
-              $(Lean.quote ctorInfo.numFields) $namesOpt).bind fun fields => do
-              $[$reads:doElem]*
-              return $(mkIdent ctorName):ident $names*)
+          let p := mkIdent (← mkFreshUserName `payload)
+          let inner ←
+            if userNames.size == binders.size then
+              mkFieldsDecoder indVal.name aux fuel p
+                (userNames.zipWith (fun n (_, t) => (n, t)) binders) names build
+            else if binders.size == 1 then
+              let results ← binders.mapM fun (_, type) => decodeField indVal.name aux fuel p type
+              combine results names build
+            else
+              let elems := mkIdent (← mkFreshUserName `elems)
+              let v := mkIdent (← mkFreshUserName `v)
+              let results ← binders.mapIdxM fun i (_, type) => do
+                let decoded ← decodeField indVal.name aux fuel v type
+                `(_root_.Json.element? (fun $v => $decoded) $elems $(Lean.quote i))
+              let combined ← combine results names build
+              `(match _root_.Json.positional? $(Lean.quote binders.size) $p with
+                | .error e => .error e
+                | .ok $elems => $combined)
+          `(Except.bind (_root_.Json.payload? $json $tag) fun $p =>
+              _root_.Json.DecodeError.at? (_root_.Json.Step.field $tag) $inner)
       return (ctorStr, body, ctorInfo.numFields)
     alts := alts.push alt
   -- Constructors with fewer fields first, since those are the cheaper matches.
   let sorted := alts.qsort (fun (_, _, x) (_, _, y) => x < y)
   let tags := sorted.map fun (tag, _, _) => Lean.quote tag
   let bodies := sorted.map fun (_, body, _) => body
-  let unknown := Lean.quote s!"no constructor of {indVal.name} has that name"
+  let known := ", ".intercalate (indVal.ctors.map fun c => s!"\"{c.eraseMacroScopes.getString!}\"")
+  let unknown := Lean.quote s!"one of {known}"
+  let shape := Lean.quote
+    s!"a string, or an object of one field, naming a constructor of {indVal.name}"
   `(match _root_.Json.getTag? $json with
     | some tag =>
       match tag with
       $[| $tags:term => $bodies:term]*
-      | _ => Except.error $unknown
-    | none => Except.error "expected a string, or an object of one field, naming a constructor")
+      | _ => Except.error (_root_.Json.DecodeError.outOfRange $unknown)
+    | none => Except.error (_root_.Json.DecodeError.wrongType $shape))
 
 /-! ## The commands -/
 
@@ -319,12 +354,12 @@ private meta def mkFromJsonCmds (declName : Name) : TermElabM (Array Command) :=
     s!"a value nested deeper than the derived decoder for {declName} was prepared to go"
   let auxCmd ←
     if counted then
-      `(def $aux:ident $binders:bracketedBinder* : Except String $resultType :=
+      `(def $aux:ident $binders:bracketedBinder* : Except _root_.Json.DecodeError $resultType :=
           match $fuel:ident with
-          | 0 => Except.error $exhausted
+          | 0 => Except.error (_root_.Json.DecodeError.custom $exhausted)
           | $fuel:ident + 1 => $body)
     else
-      `(def $aux:ident $binders:bracketedBinder* : Except String $resultType := $body)
+      `(def $aux:ident $binders:bracketedBinder* : Except _root_.Json.DecodeError $resultType := $body)
   let argNames ← mkInductArgNames indVal
   let instBinders := (← mkImplicitBinders argNames) ++
     (← mkInstImplicitBinders ``_root_.Json.FromJson indVal argNames)

@@ -75,13 +75,13 @@ def update : Array TestCase := #[
     run :=
       match sample.set? [] (.num 1) with
       | .ok j => if j == .num 1 then pure () else throw (IO.userError "wrong value")
-      | .error e => throw (IO.userError e) },
+      | .error e => throw (IO.userError (toString e)) },
   { name := "modify? applies a function where the value is"
     run :=
       match sample.modify? [.field "items", .index 0] (fun _ => .str "x") with
       | .ok j => if j.get? [.field "items", .index 0] == some (.str "x") then pure ()
                  else throw (IO.userError s!"got {compress j}")
-      | .error e => throw (IO.userError e) },
+      | .error e => throw (IO.userError (toString e)) },
   { name := "modify? reports a path that is not there"
     run :=
       match sample.modify? [.field "absent"] id with
@@ -120,18 +120,27 @@ def typed : Array TestCase := #[
     run :=
       match sample.getAs? String [.field "name"] with
       | .ok v => if v == "a" then pure () else throw (IO.userError s!"got {v}")
-      | .error e => throw (IO.userError e) },
+      | .error e => throw (IO.userError (toString e)) },
   { name := "getAs? reports the wrong type"
     run :=
       match sample.getAs? Nat [.field "name"] with
       | .ok _ => throw (IO.userError "accepted")
-      | .error _ => pure () },
+      | .error e =>
+        if e.issues.toList.map (·.path) == [[.field "name"]] then pure ()
+        else throw (IO.userError s!"reported {e}") },
+  { name := "getAs? reports a missing value at the path asked for"
+    run :=
+      match sample.getAs? Nat [.field "items", .index 7, .field "deep"] with
+      | .ok _ => throw (IO.userError "accepted")
+      | .error e =>
+        if e.issues.toList == [⟨[.field "items", .index 7, .field "deep"], .missing⟩] then pure ()
+        else throw (IO.userError s!"reported {e}") },
   { name := "setAs? encodes at a path"
     run :=
       match sample.setAs? [.field "name"] (5 : Nat) with
       | .ok j => if j.get? [.field "name"] == some (.num 5) then pure ()
                  else throw (IO.userError s!"got {compress j}")
-      | .error e => throw (IO.userError e) }
+      | .error e => throw (IO.userError (toString e)) }
 ]
 
 /-! ## Properties

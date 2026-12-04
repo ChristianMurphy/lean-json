@@ -24,22 +24,6 @@ become an object or an array is how a typo turns into a new field. `remove?` clo
 leaves in an array, so the index removed is occupied again by its successor.
 -/
 
-/-- One step into a value: a field of an object, or a position in an array. -/
-inductive Step where
-  | field (name : String)
-  | index (i : Nat)
-deriving DecidableEq, Repr, Inhabited
-
-/--
-Where a value sits inside another. Every operation here recurses along the path rather than
-through the value, so the depth reached is the length of the path the caller wrote, whatever
-the value it is applied to.
--/
-abbrev Path := List Step
-
-instance : Coe String Step := ⟨.field⟩
-instance : Coe Nat Step := ⟨.index⟩
-
 /-- The value at `p`, if there is one. Duplicate field names resolve to the last, as elsewhere. -/
 def get? (j : Json) (p : Path) : Option Json :=
   match p, j with
@@ -58,11 +42,11 @@ def getD (j : Json) (p : Path) (fallback : Json) : Json := (j.get? p).getD fallb
 
 def has (j : Json) (p : Path) : Bool := (j.get? p).isSome
 
-/-- The value at `p`, decoded. -/
-def getAs? (j : Json) (α : Type u) [FromJson α] (p : Path) : Except String α :=
+/-- The value at `p`, decoded. A problem in it is reported at its path from `j`, not from `p`. -/
+def getAs? (j : Json) (α : Type u) [FromJson α] (p : Path) : Except DecodeError α :=
   match j.get? p with
-  | some v => fromJson? v
-  | none => .error s!"no value at {repr p}"
+  | some v => (fromJson? v).mapError fun e => p.foldr DecodeError.under e
+  | none => .error (p.foldr DecodeError.under DecodeError.missing)
 
 /--
 `j` with `v` at `p`.
@@ -72,61 +56,65 @@ one field at a time works; anything else missing along the way is an error rathe
 creation, since guessing whether a gap should become an object or an array is how a typo turns
 into a new field.
 -/
-def set? (j : Json) (p : Path) (v : Json) : Except String Json :=
+def set? (j : Json) (p : Path) (v : Json) : Except DecodeError Json :=
   match p, j with
   | [], _ => .ok v
   | .field k :: rest, obj fields =>
     match findLast? fields k with
-    | some child => do
-      let child ← set? child rest v
-      (obj fields).setObjVal? k child
+    | some child =>
+      match set? child rest v with
+      | .ok child => (obj fields).setObjVal? k child
+      | .error e => .error (e.under (.field k))
     | none =>
       match rest with
       | [] => .ok (obj (fields.push (k, v)))
-      | _ => .error s!"no such field: {k}"
+      | _ => .error (DecodeError.missing.under (.field k))
   | .index i :: rest, arr elems =>
     match elems[i]? with
-    | some child => do
-      let child ← set? child rest v
-      .ok (arr (elems.setIfInBounds i child))
-    | none => .error s!"index out of bounds: {i}"
-  | .field _ :: _, _ => .error "expected an object"
-  | .index _ :: _, _ => .error "expected an array"
+    | some child =>
+      match set? child rest v with
+      | .ok child => .ok (arr (elems.setIfInBounds i child))
+      | .error e => .error (e.under (.index i))
+    | none => .error (DecodeError.missing.under (.index i))
+  | .field _ :: _, _ => .error (.wrongType "an object")
+  | .index _ :: _, _ => .error (.wrongType "an array")
 
-def setAs? (j : Json) {α : Type u} [ToJson α] (p : Path) (v : α) : Except String Json :=
+def setAs? (j : Json) {α : Type u} [ToJson α] (p : Path) (v : α) : Except DecodeError Json :=
   j.set? p (toJson v)
 
 /-- `j` with the value at `p` replaced by `f` applied to it. -/
-def modify? (j : Json) (p : Path) (f : Json → Json) : Except String Json :=
+def modify? (j : Json) (p : Path) (f : Json → Json) : Except DecodeError Json :=
   match j.get? p with
   | some v => j.set? p (f v)
-  | none => .error s!"no value at {repr p}"
+  | none => .error (p.foldr DecodeError.under DecodeError.missing)
 
 /--
 `j` without whatever is at `p`. Every field of that name goes, which matters only for a value
 that was parsed with duplicates allowed.
 -/
-def remove? (j : Json) (p : Path) : Except String Json :=
+def remove? (j : Json) (p : Path) : Except DecodeError Json :=
   match p, j with
   | [], _ => .error "the empty path names the whole value, which cannot be removed"
   | [.field k], obj fields => .ok (obj (fields.filter fun (name, _) => name != k))
   | [.index i], arr elems =>
     if i < elems.size then .ok (arr (elems.eraseIdxIfInBounds i))
-    else .error s!"index out of bounds: {i}"
+    else .error (DecodeError.missing.under (.index i))
   | .field k :: rest, obj fields =>
     match findLast? fields k with
-    | some child => do
-      let child ← remove? child rest
-      (obj fields).setObjVal? k child
-    | none => .error s!"no such field: {k}"
+    | some child =>
+      match remove? child rest with
+      | .ok child => (obj fields).setObjVal? k child
+      | .error e => .error (e.under (.field k))
+    | none => .error (DecodeError.missing.under (.field k))
   | .index i :: rest, arr elems =>
     match elems[i]? with
-    | some child => do
-      let child ← remove? child rest
-      .ok (arr (elems.setIfInBounds i child))
-    | none => .error s!"index out of bounds: {i}"
-  | .field _ :: _, _ => .error "expected an object"
-  | .index _ :: _, _ => .error "expected an array"
+    | some child =>
+      match remove? child rest with
+      | .ok child => .ok (arr (elems.setIfInBounds i child))
+      | .error e => .error (e.under (.index i))
+    | none => .error (DecodeError.missing.under (.index i))
+  | .field _ :: _, _ => .error (.wrongType "an object")
+  | .index _ :: _, _ => .error (.wrongType "an array")
 
 /-! ## Laws
 
@@ -165,7 +153,8 @@ theorem get?_set? : ∀ (p : Path) (j v j' : Json), j.set? p v = .ok j' → j'.g
           cases rest with
           | cons _ _ =>
             simp only [hf] at h
-            replace h : (Except.error s!"no such field: {k}" : Except String Json) = .ok j' := h
+            replace h : (Except.error (DecodeError.missing.under (.field k)) : Except DecodeError Json) =
+              .ok j' := h
             simp at h
           | nil =>
             simp only [hf] at h
@@ -178,7 +167,7 @@ theorem get?_set? : ∀ (p : Path) (j v j' : Json), j.set? p v = .ok j' → j'.g
           cases hc : child.set? rest v with
           | error e =>
             rw [hc] at h
-            replace h : (Except.error e : Except String Json) = .ok j' := h
+            replace h : (Except.error (e.under (.field k)) : Except DecodeError Json) = .ok j' := h
             simp at h
           | ok child' =>
             obtain ⟨i, hi⟩ := findLastIdx?_isSome hf
@@ -198,14 +187,15 @@ theorem get?_set? : ∀ (p : Path) (j v j' : Json), j.set? p v = .ok j' → j'.g
         cases he : elems[i]? with
         | none =>
           simp only [he] at h
-          replace h : (Except.error s!"index out of bounds: {i}" : Except String Json) = .ok j' := h
+          replace h : (Except.error (DecodeError.missing.under (.index i)) : Except DecodeError Json) =
+            .ok j' := h
           simp at h
         | some child =>
           simp only [he] at h
           cases hc : child.set? rest v with
           | error e =>
             rw [hc] at h
-            replace h : (Except.error e : Except String Json) = .ok j' := h
+            replace h : (Except.error (e.under (.index i)) : Except DecodeError Json) = .ok j' := h
             simp at h
           | ok child' =>
             rw [hc] at h

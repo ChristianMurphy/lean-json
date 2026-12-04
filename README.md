@@ -55,7 +55,7 @@ An object's members keep the order they were written in, and a repeated name is 
 `Number` is a `mantissa : Int` and an `exponent : Int` denoting `mantissa * 10 ^ exponent`. The exponent is never evaluated as a power of ten, so `1e1000000000` costs nothing to hold. Every number a parse returns is canonical, meaning one spelling per value, so `==`, `compare` and `hash` cannot disagree. `toFloat`, `ofFloat?`, `toInt?` and `toNat?` convert out, the last two within a padding bound.
 
 - Building: `mkObj`, `ofNat`, `ofInt`, coercions from `Bool`, `String`, `Nat`, `Int` and `Number`, and numeric literals.
-- Reading, each returning `Except String _`: `getBool?`, `getNum?`, `getStr?`, `getArr?`, `getObj?`, `getInt?`, `getNat?`, `getObjVal?`, `getArrVal?`, `setObjVal?`. Also `getObjValD`, `mergeObj`, `isNull`, `findLast?`, `dedupKeys`.
+- Reading, each returning `Except DecodeError _`: `getBool?`, `getNum?`, `getStr?`, `getArr?`, `getObj?`, `getInt?`, `getNat?`, `getObjVal?`, `getArrVal?`, `setObjVal?`. Also `getObjValD`, `mergeObj`, `isNull`, `findLast?`, `dedupKeys`.
 - Whole-value: `depth`, `uniqueKeys`, `canonicalNumbers`, `==`, `compare`, `hash`. Each keeps its pending work on the heap, so any of them answers at any depth.
 
 ## Paths
@@ -78,7 +78,9 @@ An object's members keep the order they were written in, and a repeated name is 
 
 Instances ship for `Json`, `Number`, `Bool`, `Nat`, `Int`, `String`, `String.Slice`, `Unit`, `Empty`, `Float`, `USize`, `UInt64`, `System.FilePath`, `Structured`, `Array`, `List`, `Option`, `Prod` and `Std.TreeMap String`. `USize`, `UInt64` and `Nat` beyond the `Float` range go through `bignumToJson` / `bignumFromJson?`, which use a string to avoid a lossy round trip.
 
-Helpers for writing instances by hand: `getObjValAs?`, `setObjValAs?`, `opt`, `getTag?`, `parseTagged`, `parseCtorFields`, `toStructured?`.
+Decoding fails with a `DecodeError`: every problem found, not just the first, each an `Issue` of a `Path` and a `Kind` (`missing`, `wrongType`, `outOfRange` or `custom`). `Path.toPointer` renders a path as an RFC 6901 JSON Pointer, and `toString` gives `/tags/1: expected a string; /home/y: missing`. Past `DecodeError.maxIssues` problems the rest are dropped and `truncated` is set, so a hostile document cannot make the report grow with its length. A `String` coerces to a `custom` problem, so a hand-written decoder can still say `.error "..."`.
+
+Helpers for writing instances by hand: `getObjValAs?`, `setObjValAs?`, `opt`, `getTag?`, `toStructured?`, and the combinators the derived decoders are built from, `field?`, `tagOnly?`, `payload?`, `positional?`, `element?`, `DecodeError.at?`, `DecodeError.both` and `DecodeError.each`.
 
 ## Deriving, and literal syntax
 
@@ -151,7 +153,7 @@ Each row below was measured against it on Lean v4.33.1, and each is pinned by a 
 | `{"z":1,"m":2,"a":3,"q":4}` | comes back as `z, q, m, a`: an object is a `Std.TreeMap.Raw`, so the order it was written in is gone and so is any repeated name | the order it was written in, and a repeated name if there was one |
 | printing something deeply nested | `render`, which `pretty` goes through, is `partial` and recursive, so writing a value can overflow where reading it did not | one work-stack traversal, proved to be the one that runs |
 | comparing or hashing something deeply nested | `beq'` and `hash'` are `partial` and recursive too | as above, for all five whole-value operations |
-| `setObjVal! (num 1) "a" null` | panics | `setObjVal?`, which returns `Except String Json` |
+| `setObjVal! (num 1) "a" null` | panics | `setObjVal?`, which returns `Except DecodeError Json` |
 | `toJson (1e-300 : Float)` | `0`, as is every magnitude below about `1e-7`: the encoder reads back `Float.toString`, which is fixed point, so the digits were never there. That same path calls `panic!` if the read fails | the exact decimal expansion of the bit pattern |
 | `⟨15, 1⟩` against `⟨150, 2⟩`, two spellings of `1.5` where a number is `mantissa / 10 ^ exponent` | `==` is `false`, `compare` is `.eq`, and the hashes differ: a `BEq` and an `Ord` on one type that contradict each other | one canonical value per number, so `==`, `compare` and `hash` agree on everything a parse returns |
 

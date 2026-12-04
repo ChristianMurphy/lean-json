@@ -139,35 +139,51 @@ def decoding : Array TestCase := #[
         match fromJson? (α := Tree) j with
         | .ok t => if t == Tree.node #[.leaf 1, .node #[.leaf 2]] then pure ()
                    else throw (IO.userError s!"came back as {repr t}")
-        | .error e => throw (IO.userError e) }
+        | .error e => throw (IO.userError (toString e)) }
 ]
 
-private def refuses (name : String) (α : Type) [FromJson α] (text : String) : TestCase where
+private def kindName : DecodeError.Kind → String
+  | .missing => "missing"
+  | .wrongType _ => "wrongType"
+  | .outOfRange _ => "outOfRange"
+  | .custom _ => "custom"
+
+/-- Decoding `text` fails with exactly these problems, each a JSON Pointer and a kind. -/
+private def failsWith (name : String) (α : Type) [FromJson α] (text : String)
+    (expected : List (String × String)) : TestCase where
   name := name
   run :=
     match Json.parse text with
     | .error e => throw (IO.userError s!"the text did not parse: {e}")
     | .ok j =>
       match fromJson? (α := α) j with
-      | .error _ => pure ()
       | .ok _ => throw (IO.userError "accepted")
+      | .error e =>
+        let got := e.issues.toList.map fun i => (Path.toPointer i.path, kindName i.kind)
+        if got == expected then pure () else throw (IO.userError s!"reported {got}")
 
 def refusal : Array TestCase := #[
-  refuses "a missing field" Point "{\"x\":1}",
-  refuses "a field of the wrong type" Point "{\"x\":1,\"y\":\"two\"}",
-  refuses "an unknown constructor" Colour "\"purple\"",
-  refuses "a constructor given the wrong shape" Shape "{\"rect\":[1,2]}",
-  refuses "an array where an object belongs" Person "[]",
-  { name := "the message names the field that was wrong"
-    run :=
-      match Json.parse "{\"x\":1,\"y\":\"two\"}" with
-      | .error e => throw (IO.userError s!"the text did not parse: {e}")
-      | .ok j =>
-        match fromJson? (α := Point) j with
-        | .error e =>
-          if e.splitOn "y" |>.length |> (· > 1) then pure ()
-          else throw (IO.userError s!"the message was {e}")
-        | .ok _ => throw (IO.userError "accepted") }
+  failsWith "a missing field is missing, not a wrong null" Point "{\"x\":1}"
+    [("/y", "missing")],
+  failsWith "a field of the wrong type" Point "{\"x\":1,\"y\":\"two\"}" [("/y", "wrongType")],
+  failsWith "every failing field is reported, not just the first" Point "{\"x\":\"a\",\"y\":\"b\"}"
+    [("/x", "wrongType"), ("/y", "wrongType")],
+  failsWith "an element is reported at its index" Person
+    "{\"name\":\"a\",\"tags\":[\"t\",3,\"u\",4],\"home\":{\"x\":0,\"y\":0}}"
+    [("/tags/1", "wrongType"), ("/tags/3", "wrongType")],
+  failsWith "a nested failure is reported at its full path" Person
+    "{\"name\":\"a\",\"tags\":[],\"home\":{\"x\":0}}" [("/home/y", "missing")],
+  failsWith "an unknown constructor is out of range" Colour "\"purple\"" [("", "outOfRange")],
+  failsWith "a named constructor field is reported under the constructor" Shape
+    "{\"rect\":{\"width\":2,\"height\":\"x\"}}" [("/rect/height", "wrongType")],
+  failsWith "a positional constructor field is reported at its index" Positional
+    "{\"pair\":[1,2]}" [("/pair/1", "wrongType")],
+  failsWith "a constructor given the wrong shape" Shape "{\"rect\":[1,2]}"
+    [("/rect", "wrongType")],
+  failsWith "an array where an object belongs" Person "[]" [("", "wrongType")],
+  failsWith "recursion reports the path through every level" Tree
+    "{\"node\":{\"children\":[{\"leaf\":{\"value\":1}},{\"leaf\":{\"value\":true}}]}}"
+    [("/node/children/1/leaf/value", "wrongType")]
 ]
 
 /-! ## Properties -/

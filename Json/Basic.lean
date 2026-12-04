@@ -7,6 +7,7 @@ module
 public import Json.Array
 public import Json.Number
 public import Json.Fold
+public import Json.DecodeError
 public import Std.Data.HashSet
 
 public section
@@ -21,7 +22,7 @@ parsed value is a faithful image of its text. Lookup takes the last of a repeate
 ECMA-262 and the mainstream implementations do. Equality and hashing are structural, which is
 safe here because `Json.Number` keeps one spelling of each number.
 
-Nothing here panics: an accessor returns `Except String`, or a default where the name says so.
+Nothing here panics: an accessor returns `Except DecodeError`, or a default where the name says so.
 Each of `beq`, `hash`, `uniqueKeys`, `canonicalNumbers` and `depth` is written as a recursion,
 which is the form its proofs are stated against, and paired with a `csimp` lemma that hands the
 compiled program the equal traversal from `Json.Fold`, whose pending work is a list rather than
@@ -842,68 +843,69 @@ theorem depth_obj_lt {k : String} {v : Json} {fields : Array (String × Json)}
 
 /-! ## Accessors
 
-Each reads one thing and says in `Except String` why it could not, so that a wrong shape is a
-value to handle rather than a panic. Where an object names a field twice, the last one wins.
+Each reads one thing and says in a `DecodeError` why it could not, so that a wrong shape is a
+value to handle rather than a panic. A path in the error is relative to the value the accessor was
+given. Where an object names a field twice, the last one wins.
 -/
 
-def getBool? : Json → Except String Bool
+def getBool? : Json → Except DecodeError Bool
   | bool b => .ok b
-  | _ => .error "expected a boolean"
+  | _ => .error (.wrongType "a boolean")
 
-def getNum? : Json → Except String Number
+def getNum? : Json → Except DecodeError Number
   | num n => .ok n
-  | _ => .error "expected a number"
+  | _ => .error (.wrongType "a number")
 
-def getStr? : Json → Except String String
+def getStr? : Json → Except DecodeError String
   | str s => .ok s
-  | _ => .error "expected a string"
+  | _ => .error (.wrongType "a string")
 
-def getArr? : Json → Except String (Array Json)
+def getArr? : Json → Except DecodeError (Array Json)
   | arr elems => .ok elems
-  | _ => .error "expected an array"
+  | _ => .error (.wrongType "an array")
 
-def getObj? : Json → Except String (Array (String × Json))
+def getObj? : Json → Except DecodeError (Array (String × Json))
   | obj fields => .ok fields
-  | _ => .error "expected an object"
+  | _ => .error (.wrongType "an object")
 
-def getInt? : Json → Except String Int
+def getInt? : Json → Except DecodeError Int
   | num n =>
     match n.toInt? with
     | some i => .ok i
-    | none => .error "number is not an integer of a workable size"
-  | _ => .error "expected a number"
+    | none => .error (.outOfRange "an integer of a workable size")
+  | _ => .error (.wrongType "a number")
 
-def getNat? : Json → Except String Nat
+def getNat? : Json → Except DecodeError Nat
   | num n =>
     match n.toNat? with
     | some i => .ok i
-    | none => .error "number is not a natural number of a workable size"
-  | _ => .error "expected a number"
+    | none => .error (.outOfRange "a natural number of a workable size")
+  | _ => .error (.wrongType "a number")
 
-def getObjVal? : Json → String → Except String Json
+def getObjVal? : Json → String → Except DecodeError Json
   | obj fields, k =>
     match findLast? fields k with
     | some v => .ok v
-    | none => .error s!"no such field: {k}"
-  | _, _ => .error "expected an object"
+    | none => .error (DecodeError.missing.under (.field k))
+  | _, _ => .error (.wrongType "an object")
 
-def getArrVal? : Json → Nat → Except String Json
+def getArrVal? : Json → Nat → Except DecodeError Json
   | arr elems, i =>
     match elems[i]? with
     | some v => .ok v
-    | none => .error s!"index out of bounds: {i}"
-  | _, _ => .error "expected an array"
+    | none => .error (DecodeError.missing.under (.index i))
+  | _, _ => .error (.wrongType "an array")
 
 def getObjValD (j : Json) (k : String) : Json :=
   (j.getObjVal? k).toOption.getD null
 
 /-- Replaces the last field named `k`, or appends one, leaving other fields where they are. -/
-def setObjVal? : Json → String → Json → Except String Json
+def setObjVal? : Json → String → Json → Except DecodeError Json
   | obj fields, k, v =>
     match findLastIdx? fields k with
     | some i => .ok (obj (fields.setIfInBounds i (k, v)))
     | none => .ok (obj (fields.push (k, v)))
-  | _, _, _ => .error "expected an object"
+  | _, _, _ => .error (.wrongType "an object")
 
 /-- `{...a, ...b}`, with `b`'s fields winning. Yields `b` when `a` is not an object. -/
 def mergeObj : Json → Json → Json

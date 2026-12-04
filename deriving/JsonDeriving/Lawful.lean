@@ -24,11 +24,18 @@ by name and takes one step per field, using the lemmas in `Json.Derived`. Each f
 an instance argument, so `Valid` is the conjunction of the fields' `Valid`.
 -/
 
+private structure Field where
+  access : Name
+  json : String
+  optional : Bool
+
 private inductive Shape where
   | nullary
   | single
   | positional
   | named (names : Array String)
+  /-- A structure's, written as an object of its fields with no constructor around it. -/
+  | record (fields : Array Field)
 
 /-- How a field refers to the type being derived, which decides how its law is proved. -/
 private inductive Kind where
@@ -43,11 +50,6 @@ private structure Ctor where
   fields : Array Ident
   shape : Shape
   kinds : Array Kind
-
-private structure Field where
-  access : Name
-  json : String
-  optional : Bool
 
 private meta def conj (ts : List Term) : TermElabM Term :=
   match ts with
@@ -74,7 +76,15 @@ private meta def kindOf (indName : Name) (type : Expr) : Kind :=
   else if inner ``Option then .option
   else .plain
 
-private meta def ctorsOf (indVal : InductiveVal) : TermElabM (Array Ctor) :=
+private meta def fieldsOf (indName : Name) : TermElabM (Array Field) := do
+  let fields := getStructureFieldsFlattened (← getEnv) indName (includeSubobjectFields := false)
+  fields.mapM fun field => do
+    let (optional, json) ← jsonFieldName field
+    return { access := field, json, optional }
+
+private meta def ctorsOf (indVal : InductiveVal) : TermElabM (Array Ctor) := do
+  let record ←
+    if isStructure (← getEnv) indVal.name then some <$> fieldsOf indVal.name else pure none
   indVal.ctors.toArray.mapM fun ctorName => do
     let ctorInfo ← getConstInfoCtor ctorName
     forallTelescopeReducing ctorInfo.type fun xs _ => do
@@ -86,18 +96,13 @@ private meta def ctorsOf (indVal : InductiveVal) : TermElabM (Array Ctor) :=
       let n := ctorInfo.numFields
       -- The same choice of shape the decoder makes.
       let shape :=
-        if n == 0 then .nullary
+        if let some fields := record then .record fields
+        else if n == 0 then .nullary
         else if names.size == n then .named names
         else if n == 1 then .single
         else .positional
       let kinds ← xs[indVal.numParams:].toArray.mapM fun x => return kindOf indVal.name (← inferType x)
       return { name := ctorName, fields := ← freshIdents `a n, shape, kinds }
-
-private meta def fieldsOf (indName : Name) : TermElabM (Array Field) := do
-  let fields := getStructureFieldsFlattened (← getEnv) indName (includeSubobjectFields := false)
-  fields.mapM fun field => do
-    let (optional, json) ← jsonFieldName field
-    return { access := field, json, optional }
 
 /-- `@C _ … _ a₁ … aₙ`, the constructor applied to its fields, the parameters left to unify. -/
 private meta def ctorPattern (indVal : InductiveVal) (c : Ctor) : TermElabM Term := do
@@ -145,9 +150,6 @@ private meta def checkDerivable (indVal : InductiveVal) : TermElabM Unit := do
   if indVal.all.length != 1 || indVal.numIndices != 0 then
     throwError "cannot derive a proof about {indVal.name}'s JSON codec: it is defined mutually or \
 indexed. Write the instance by hand."
-  if indVal.isRec && isStructure (← getEnv) indVal.name then
-    throwError "cannot derive a proof about {indVal.name}'s JSON codec, which is a \
-recursive structure. Write the instance by hand."
 
 /-! ## `LawfulJson` -/
 
@@ -155,10 +157,19 @@ private meta def findLastLemmas : TermElabM Term :=
   `(by simp [_root_.Json.Derived.findLast?_cons, _root_.Json.Derived.findLast?_nil,
       _root_.Json.Derived.findLast?_append, _root_.Json.Derived.findLast?_opt])
 
-/-- The names an encoder writes for these fields lie within all of their names, in order. -/
-private meta def namesChain (fields : Array Field) : TermElabM Term := do
-  fields.foldrM (init := ← `(_root_.Json.Derived.names_nil)) fun f acc =>
-    if f.optional then `(_root_.Json.Derived.names_opt $acc)
+/--
+The names an encoder writes for these fields lie within all of their names, in order. An optional
+field of the type itself is written by a `match` rather than `opt`, so after its case split it is
+either absent or a single field, and the chain tries each.
+-/
+private meta def namesChain (fields : Array Field)
+    (kinds : Array Kind := fields.map fun _ => .plain) : TermElabM Term := do
+  (fields.zip kinds).foldrM (init := ← `(_root_.Json.Derived.names_nil)) fun (f, kind) acc =>
+    if f.optional && kind matches .option then
+      `(by first
+        | exact _root_.Json.Derived.names_absent $(Lean.quote f.json) $acc
+        | exact _root_.Json.Derived.names_single $acc)
+    else if f.optional then `(_root_.Json.Derived.names_opt $acc)
     else `(_root_.Json.Derived.names_single $acc)
 
 private meta def lawfulStructProof (indName : Name) (strict : Bool) (toAux fromAux : Ident) :
@@ -209,6 +220,22 @@ private meta def lawfulCtorTactics (strict : Bool) (unfold : Array Term) (c : Ct
       rws := rws.push (← `(_root_.Json.Derived.onlyFields?_of_names (by simp)))
     return #[← simpWith (base.push (← `(_root_.Json.getObj?))), ← `(tactic| rw [$[$rws:term],*]),
       ← `(tactic| all_goals rfl)]
+  | .record fields =>
+    let args ← (unfold ++ #[← `(_root_.Json.mkObj), ← `(_root_.Json.getObj?)]).mapM fun t =>
+      `(Lean.Parser.Tactic.simpLemma| $t:term)
+    let mut tacs := #[← `(tactic| simp only [$args,*])]
+    for ((f, kind), e) in (fields.zip c.kinds).zip es do
+      let found ← findLastLemmas
+      if f.optional && kind matches .option then
+        tacs := tacs.push (← `(tactic| rw [_root_.Json.Derived.field?_at $e $found]))
+      else if f.optional then
+        tacs := tacs.push (← `(tactic| rw [_root_.Json.Derived.field?_opt $e $found]))
+      else
+        tacs := tacs.push (← `(tactic| rw [_root_.Json.Derived.field?_of $e $found]))
+    if strict then
+      tacs := tacs.push
+        (← `(tactic| rw [_root_.Json.Derived.onlyFields?_of_names $(← namesChain fields c.kinds)]))
+    return tacs.push (← `(tactic| all_goals rfl))
 
 private meta def lawfulInductProof (indVal : InductiveVal) (strict : Bool) (toAux fromAux : Ident) :
     TermElabM Term := do
@@ -275,6 +302,18 @@ private meta def wireCtorTerm (canonical : Bool) (c : Ctor) (facts : Array Term)
       if canonical then `(_root_.Json.canonicalNumbers_arr $elems)
       else `(_root_.Json.uniqueKeys_arr $elems)
     object (← values #[arr])
+  | .record fields =>
+    let parts ← (fields.zip (facts.zip c.kinds)).foldrM
+      (init := ← `(_root_.Json.Derived.fields_nil)) fun (f, fact, kind) acc =>
+        if f.optional && kind matches .option then
+          `(by first
+            | exact _root_.Json.Derived.fields_absent $acc
+            | exact _root_.Json.Derived.fields_single $fact $acc)
+        else if f.optional then `(_root_.Json.Derived.fields_opt $fact $acc)
+        else `(_root_.Json.Derived.fields_single $fact $acc)
+    if canonical then `(_root_.Json.Derived.canonicalNumbers_mkObj_flatten $parts)
+    else `(_root_.Json.Derived.uniqueKeys_mkObj_flatten $(← namesChain fields c.kinds) (by simp)
+      $parts)
 
 private meta def wireInductProof (indVal : InductiveVal) (canonical : Bool) (toAux : Ident) :
     TermElabM Term := do
@@ -417,11 +456,12 @@ field needs is read off its constructor's encoding by `simp` and `omega`.
 
 private meta def depthBound (hn : Ident) (extra : Array Ident) : TermElabM (TSyntax `tactic) :=
   `(tactic| (simp [_root_.Json.depth, _root_.Json.depthFields, _root_.Json.depthList,
-      _root_.Json.mkObj] at $hn:ident $[$extra:ident]* ⊢; omega))
+      _root_.Json.mkObj, _root_.Json.Derived.depthFields_append]
+    at $hn:ident $[$extra:ident]* ⊢; omega))
 
 /-- `e`, the round trip of one field, read back with the count `m` left after this level. -/
-private meta def recRoundTrip (toAux fromAux hne m hn e a hi : Ident) (ih : Option Ident)
-    (v : Option Ident) (kind : Kind) : TermElabM (TSyntax `tactic) := do
+private meta def recRoundTrip (self : Term) (toAux fromAux hne m hn e a hi : Ident)
+    (ih v : Option Ident) (kind : Kind) : TermElabM (TSyntax `tactic) := do
   let some ih := ih | `(tactic| have $e:ident := _root_.Json.LawfulJson.fromJson?_toJson $a $hi)
   let hd := mkIdent (← mkFreshUserName `hd)
   match kind with
@@ -444,10 +484,11 @@ private meta def recRoundTrip (toAux fromAux hne m hn e a hi : Ident) (ih : Opti
     `(tactic| first
       | have $e:ident := _root_.Json.Derived.optionOf?_some (d := $fromAux $m) ($hne $v)
           ($ih $v rfl $m $(← `(by $(← depthBound hn #[]):tactic)))
-      | have $e:ident : _root_.Json.optionOf? ($fromAux $m) _root_.Json.null = .ok none := rfl)
+      | have $e:ident : _root_.Json.optionOf? ($fromAux $m) _root_.Json.null =
+          .ok (none : Option $self) := rfl)
 
-private meta def lawfulRecCase (strict : Bool) (toAux fromAux hne : Ident) (c : Ctor) :
-    TermElabM (TSyntax `tactic) := do
+private meta def lawfulRecCase (strict : Bool) (self : Term) (toAux fromAux hne : Ident)
+    (c : Ctor) : TermElabM (TSyntax `tactic) := do
   let hs ← freshIdents `h c.fields.size
   let es ← freshIdents `e c.fields.size
   let n := mkIdent (← mkFreshUserName `n)
@@ -466,7 +507,7 @@ private meta def lawfulRecCase (strict : Bool) (toAux fromAux hne : Ident) (c : 
       splits := splits.push (← `(tactic| all_goals rcases $a:ident with _ | $v:ident))
   let mut body : Array (TSyntax `tactic) := #[← `(tactic| rw [$toAux:ident] at $hn:ident ⊢)]
   for (((a, hi), e), ((ih, v), kind)) in ((c.fields.zip hs).zip es).zip ((ihs.zip vs).zip c.kinds) do
-    body := body.push (← recRoundTrip toAux fromAux hne m hn e a hi ih v kind)
+    body := body.push (← recRoundTrip self toAux fromAux hne m hn e a hi ih v kind)
   body := body ++ (← lawfulCtorTactics strict #[fromAux] c es)
   let names ← (c.fields ++ hs ++ ihs.filterMap id).mapM fun i => `(Lean.binderIdent| $i:ident)
   let level ← `(tactic| all_goals
@@ -489,12 +530,12 @@ private meta def mkLawfulRecCmds (indVal : InductiveVal) (strict : Bool) (toAuxN
   let h := mkIdent (← mkFreshUserName `h)
   let hne := mkIdent (← mkFreshUserName `hne)
   let key := mkIdent (← mkFreshUserName `key)
-  let cases ← ctors.mapM (lawfulRecCase strict toAux fromAux hne)
+  let cases ← ctors.mapM (lawfulRecCase strict type toAux fromAux hne)
   let eqDef := mkIdent (`_root_ ++ toAuxName ++ `eq_def)
   -- Every derived encoding is a string or an object, so `some` is never written as `null`.
   let neNull : Array (TSyntax `tactic) ←
     if ctors.any (·.kinds.any (· matches .option)) then
-      (#[·]) <$> `(tactic| have $hne:ident : ∀ v, $toAux v ≠ _root_.Json.null := by
+      (#[·]) <$> `(tactic| have $hne:ident : ∀ v : $type, $toAux v ≠ _root_.Json.null := by
           intro v
           rw [$eqDef:ident]
           split <;> simp [_root_.Json.mkObj])

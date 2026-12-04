@@ -124,16 +124,18 @@ structure Branch where
   more : List Branch
   next : Option Branch
   alt? : Option Branch
-deriving ToJson, FromJson, BEq, Repr
+deriving ToJson, FromJson, LawfulJson, WireJson, BEq, Repr
 
 private def leafBranch (label : String) : Branch :=
   { label, kids := #[], more := [], next := none, alt? := none }
 
-/--
-error: cannot derive a proof about Test.Codecs.Branch's JSON codec, which is a recursive structure. Write the instance by hand.
--/
-#guard_msgs in
-deriving instance LawfulJson for Branch
+/-- A closed recursive structure under a parameter, with an optional field that is not recursive. -/
+@[json_deny_unknown_fields]
+structure Thread (α : Type) where
+  val : α
+  note? : Option String
+  rest? : Option (Thread α)
+deriving ToJson, FromJson, LawfulJson, WireJson, BEq, Repr
 
 /--
 error: cannot derive a proof about Test.Codecs.Unencoded's JSON codec: derive Json.ToJson for it with this package first, in the same `deriving` clause or before it
@@ -157,6 +159,11 @@ inductive Rose (α : Type) where
   | node (v : α) (kids : List (Rose α))
 deriving ToJson, FromJson, LawfulJson, WireJson
 
+/-- An `Option` of the type under a parameter, where only the instance's type fixes the payload's. -/
+inductive Linked (α : Type) where
+  | node (v : α) (next : Option (Linked α))
+deriving ToJson, FromJson, LawfulJson, WireJson
+
 /-- Two `Option`s of the type in one constructor, whose encoder has an equation per combination. -/
 inductive Two where
   | pair (l : Option Two) (r : Option Two) (n : Nat)
@@ -171,6 +178,7 @@ deriving ToJson, FromJson, LawfulJson, WireJson
 
 example : WireJson (Rose (Option Expr)) := inferInstance
 example : LawfulJson (Rose (Option Expr)) := inferInstance
+example : LawfulJson (Thread (Linked Nat)) := inferInstance
 
 /--
 A chain written as text and read back is the chain it was, for any chain whose numbers fit the
@@ -372,6 +380,8 @@ def denial : Array TestCase := #[
   roundTrips "a closed structure round trips" ({ x := 1, label? := some "a" } : Closed),
   roundTrips "a closed structure round trips without its optional field" ({ x := 1, label? := none } : Closed),
   roundTrips "a closed type's positional constructor is unaffected" (ClosedShape.pair 1 2),
+  roundTrips "a closed recursive structure round trips"
+    ({ val := 1, note? := some "n", rest? := some { val := 2, note? := none, rest? := none } } : Thread Nat),
   { name := "an open structure still ignores an unknown field"
     run :=
       match fromJson? (α := Point) (.obj #[("x", .num 1), ("y", .num 2), ("z", .num 3)]) with

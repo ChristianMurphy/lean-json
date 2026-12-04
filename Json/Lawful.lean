@@ -441,6 +441,37 @@ theorem field?_of {α : Type u} {d : Json → Except DecodeError α} {fs : Array
   simp [field?, hf, DecodeError.at?, e, Except.mapError]
 
 /--
+A field is decoded as whatever the decoder makes of the value found under its name, or of `null`
+when nothing is. It is the step for an optional field of a recursive structure, which its encoder
+omits when `none`, so that one step serves whether the field is present or not.
+
+`hj` says the lookup of `k` in `fs` gives `j`, with `null` standing in for an absent field, and
+`e` that `d` decodes `j` as `a`. The conclusion is that `field?` decodes `a`: a present field is
+decoded as it was found, and an absent one as `null`, which `field?` tries before reporting it
+missing.
+-/
+theorem field?_at {α : Type u} {d : Json → Except DecodeError α} {fs : Array (String × Json)}
+    {k : String} {j : Json} {a : α} (e : d j = .ok a) (hj : (findLast? fs k).getD null = j) :
+    field? d fs k = .ok a := by
+  cases hf : findLast? fs k with
+  | none => simp only [hf, Option.getD_none] at hj; subst hj; simp [field?, hf, e]
+  | some v => simp only [hf, Option.getD_some] at hj; subst hj; exact field?_of e hf
+
+/--
+The depth of the fields of two lists written one after the other is the greater of their depths.
+It lets a depth bound be read off an object some of whose fields are not known, such as the part
+`opt` writes for an optional field.
+
+`depthFields` is the deepest value among the fields, so the depth over `l₁ ++ l₂` is the larger of
+the depths over `l₁` and over `l₂`.
+-/
+theorem depthFields_append (l₁ l₂ : List (String × Json)) :
+    depthFields (l₁ ++ l₂) = max (depthFields l₁) (depthFields l₂) := by
+  induction l₁ with
+  | nil => simp [depthFields]
+  | cons p rest ih => obtain ⟨_, _⟩ := p; simp [depthFields, ih, Nat.max_assoc]
+
+/--
 An array encoded element by element is decoded back, when the decoder undoes the encoder on each
 element. It is the step for a field holding an array of a recursive type.
 
@@ -551,6 +582,20 @@ theorem fields_opt {α : Type u} [ToJson α] {k : String} {l : Option α}
   · exact t part hpart p hp
 
 /--
+An empty part adds no value to what must have a property. It is the step for an optional field of
+a recursive structure holding `none`, for which the encoder writes nothing.
+
+`t` covers the remaining parts; the conclusion covers them with the empty part at their head,
+which has no field to ask `P` of.
+-/
+theorem fields_absent {parts : List (List (String × Json))}
+    (t : ∀ part ∈ parts, ∀ p ∈ part, P p.2) : ∀ part ∈ [] :: parts, ∀ p ∈ part, P p.2 := by
+  intro part hpart p hp
+  rcases List.mem_cons.mp hpart with rfl | hpart
+  · simp at hp
+  · exact t part hpart p hp
+
+/--
 The names of no parts are a sublist of no names. It ends a derived proof that an encoder writes
 no name twice.
 
@@ -585,6 +630,18 @@ theorem names_opt {α : Type u} [ToJson α] {k : String} {l : Option α}
   cases l with
   | none => simpa [opt] using t.cons k
   | some _ => simpa [opt] using t.cons_cons k
+
+/--
+An empty part writes no name, so the names written stay within those that could be. It is the step
+for an optional field of a recursive structure holding `none`, which its encoder omits.
+
+`k` is the name the field would have been written under, and `t` covers the remaining parts
+against `ks`. The conclusion is that the names, with nothing added, occur within `k :: ks`.
+-/
+theorem names_absent (k : String) {parts : List (List (String × Json))} {ks : List String}
+    (t : (parts.flatten.map Prod.fst).Sublist ks) :
+    (([] :: parts).flatten.map Prod.fst).Sublist (k :: ks) := by
+  simpa using t.cons k
 
 /--
 The values of no fields all have a property. It ends a derived proof about a constructor's

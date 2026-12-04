@@ -57,6 +57,8 @@ inductive DecodeError.Kind where
   | wrongType (expected : String)
   /-- The right JSON type, but a value the target cannot hold, such as `-1` for a `Nat`. -/
   | outOfRange (expected : String)
+  /-- A field the decoder does not know, refused rather than ignored. -/
+  | unexpected
   /-- Anything else, for a hand-written decoder to describe in its own words. -/
   | custom (message : String)
 deriving DecidableEq, Repr, Inhabited
@@ -65,6 +67,7 @@ def DecodeError.Kind.message : DecodeError.Kind → String
   | .missing => "missing"
   | .wrongType expected => s!"expected {expected}"
   | .outOfRange expected => s!"out of range: expected {expected}"
+  | .unexpected => "unexpected"
   | .custom message => message
 
 /-- One problem, at the path from the value being decoded to where it was found. -/
@@ -95,6 +98,7 @@ def ofKind (kind : Kind) : DecodeError := { first := ⟨[], kind⟩ }
 def missing : DecodeError := ofKind .missing
 def wrongType (expected : String) : DecodeError := ofKind (.wrongType expected)
 def outOfRange (expected : String) : DecodeError := ofKind (.outOfRange expected)
+def unexpected : DecodeError := ofKind .unexpected
 def custom (message : String) : DecodeError := ofKind (.custom message)
 
 /-- A message is a problem in the decoder's own words, so `.error "..."` reads as it always has. -/

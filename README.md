@@ -78,9 +78,9 @@ An object's members keep the order they were written in, and a repeated name is 
 
 Instances ship for `Json`, `Number`, `Bool`, `Nat`, `Int`, `String`, `String.Slice`, `Unit`, `Empty`, `Float`, `USize`, `UInt64`, `System.FilePath`, `Structured`, `Array`, `List`, `Option`, `Prod` and `Std.TreeMap String`. `USize`, `UInt64` and `Nat` beyond the `Float` range go through `bignumToJson` / `bignumFromJson?`, which use a string to avoid a lossy round trip.
 
-Decoding fails with a `DecodeError`: every problem found, not just the first, each an `Issue` of a `Path` and a `Kind` (`missing`, `wrongType`, `outOfRange` or `custom`). `Path.toPointer` renders a path as an RFC 6901 JSON Pointer, and `toString` gives `/tags/1: expected a string; /home/y: missing`. Past `DecodeError.maxIssues` problems the rest are dropped and `truncated` is set, so a hostile document cannot make the report grow with its length. A `String` coerces to a `custom` problem, so a hand-written decoder can still say `.error "..."`.
+Decoding fails with a `DecodeError`: every problem found, not just the first, each an `Issue` of a `Path` and a `Kind` (`missing`, `wrongType`, `outOfRange`, `unexpected` or `custom`). `Path.toPointer` renders a path as an RFC 6901 JSON Pointer, and `toString` gives `/tags/1: expected a string; /home/y: missing`. Past `DecodeError.maxIssues` problems the rest are dropped and `truncated` is set, so a hostile document cannot make the report grow with its length. A `String` coerces to a `custom` problem, so a hand-written decoder can still say `.error "..."`.
 
-Helpers for writing instances by hand: `getObjValAs?`, `setObjValAs?`, `opt`, `getTag?`, `toStructured?`, and the combinators the derived decoders are built from, `field?`, `tagOnly?`, `payload?`, `positional?`, `element?`, `DecodeError.at?`, `DecodeError.both` and `DecodeError.each`.
+Helpers for writing instances by hand: `getObjValAs?`, `setObjValAs?`, `opt`, `getTag?`, `toStructured?`, and the combinators the derived decoders are built from, `field?`, `onlyFields?`, `tagOnly?`, `payload?`, `positional?`, `element?`, `DecodeError.at?`, `DecodeError.both` and `DecodeError.each`.
 
 ## Deriving, and literal syntax
 
@@ -99,6 +99,8 @@ deriving ToJson, FromJson
 ```
 
 Recursive types are derived too, through the type itself or an `Array`, `List` or `Option` of it. A field that mentions its own type in some other shape, and a group of mutually defined types, are refused at derive time rather than derived as something that might not terminate.
+
+A derived decoder ignores a field the type does not have. `@[json_deny_unknown_fields]` on the type makes it refuse one instead, in the object of a structure and in a constructor's named fields, reporting each as `unexpected` alongside any other problem. Give it before `deriving`, or with `attribute [json_deny_unknown_fields] T` before `deriving instance FromJson for T`.
 
 ## Streams
 

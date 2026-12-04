@@ -240,6 +240,14 @@ def field? (decode : Json → Except DecodeError α) (fields : Array (String × 
     | .ok a => .ok a
     | .error _ => .error (DecodeError.missing.under (.field name))
 
+/-- Succeeds when every field is named in `known`; otherwise reports each that is not. -/
+def onlyFields? (fields : Array (String × Json)) (known : Array String) :
+    Except DecodeError Unit :=
+  fields.foldl (init := .ok ()) fun acc (k, _) =>
+    if known.contains k then acc
+    else DecodeError.accumulate acc (.error (DecodeError.unexpected.under (.field k)) :
+      Except DecodeError Unit) fun _ _ => ()
+
 /-- The field named `k`, decoded, as `field?` reads it. -/
 def getObjValAs? (j : Json) (α : Type u) [FromJson α] (k : String) : Except DecodeError α :=
   match j with

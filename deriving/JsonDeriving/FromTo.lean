@@ -26,6 +26,18 @@ level, so it cannot run out before the value does. A type that cannot recurse ge
 count nor the traversal that works out what it should be.
 -/
 
+/--
+`@[json_deny_unknown_fields]` on a type makes its derived decoder refuse a field it does not
+know, in the structure's object and in each payload of named constructor fields, rather than
+ignore it.
+-/
+meta initialize denyUnknownFieldsAttr : TagAttribute ←
+  registerTagAttribute `json_deny_unknown_fields
+    "the derived JSON decoder refuses a field the type does not have" fun declName => do
+      unless (← isInductive declName) do
+        throwError "@[json_deny_unknown_fields] applies to a structure or an inductive type, \
+not to {declName}"
+
 private meta def mentions (indName : Name) (type : Expr) : Bool :=
   (type.find? (·.isConstOf indName)).isSome
 
@@ -230,29 +242,39 @@ private meta def combine (results : Array Term) (names : Array Ident) (build : T
   | none => `(Except.ok $build)
   | some (acc, pat) => `(Functor.map (fun $pat => $build) $acc)
 
-/-- The fields of an object, each decoded from the field its name gives. -/
-private meta def mkFieldsDecoder (indName : Name) (aux : Ident) (fuel : Ident) (source : Term)
-    (fields : Array (String × Expr)) (names : Array Ident) (build : Term) : TermElabM Term := do
+/--
+The fields of an object, each decoded from the field its name gives. With `strict`, a field
+named by none of them is a problem too, reported alongside the others.
+-/
+private meta def mkFieldsDecoder (indName : Name) (strict : Bool) (aux : Ident) (fuel : Ident)
+    (source : Term) (fields : Array (String × Expr)) (names : Array Ident) (build : Term) :
+    TermElabM Term := do
   let fieldsId := mkIdent (← mkFreshUserName `fields)
   let v := mkIdent (← mkFreshUserName `v)
   let results ← fields.mapM fun (name, type) => do
     let decoded ← decodeField indName aux fuel v type
     `(_root_.Json.field? (fun $v => $decoded) $fieldsId $(Lean.quote name))
-  let body ← combine results names build
+  let body ←
+    if strict then
+      let known : Array Term := fields.map fun (name, _) => Lean.quote name
+      let check ← `(_root_.Json.onlyFields? $fieldsId #[$[$known:term],*])
+      combine (results.push check) (names.push (mkIdent (← mkFreshUserName `known))) build
+    else
+      combine results names build
   `(match _root_.Json.getObj? $source with
     | .error e => .error e
     | .ok $fieldsId => $body)
 
-private meta def mkFromJsonBodyForStruct (indName : Name) (aux : Ident) (fuel : Ident)
-    (json : Ident) : TermElabM Term := do
+private meta def mkFromJsonBodyForStruct (indName : Name) (strict : Bool) (aux : Ident)
+    (fuel : Ident) (json : Ident) : TermElabM Term := do
   let fields := getStructureFieldsFlattened (← getEnv) indName (includeSubobjectFields := false)
   let typed ← fields.mapM fun field => do
     return ((← jsonFieldName field).2, ← fieldType indName field)
   let names := fields.map mkIdent
-  mkFieldsDecoder indName aux fuel json typed names (← `({ $[$names:ident := $(id names)],* }))
+  mkFieldsDecoder indName strict aux fuel json typed names (← `({ $[$names:ident := $(id names)],* }))
 
-private meta def mkFromJsonBodyForInduct (indVal : InductiveVal) (aux : Ident) (fuel : Ident)
-    (json : Ident) : TermElabM Term := do
+private meta def mkFromJsonBodyForInduct (indVal : InductiveVal) (strict : Bool) (aux : Ident)
+    (fuel : Ident) (json : Ident) : TermElabM Term := do
   let mut alts := #[]
   for ctorName in indVal.ctors do
     let ctorInfo ← getConstInfoCtor ctorName
@@ -276,7 +298,7 @@ private meta def mkFromJsonBodyForInduct (indVal : InductiveVal) (aux : Ident) (
           let p := mkIdent (← mkFreshUserName `payload)
           let inner ←
             if userNames.size == binders.size then
-              mkFieldsDecoder indVal.name aux fuel p
+              mkFieldsDecoder indVal.name strict aux fuel p
                 (userNames.zipWith (fun n (_, t) => (n, t)) binders) names build
             else if binders.size == 1 then
               let results ← binders.mapM fun (_, type) => decodeField indVal.name aux fuel p type
@@ -338,6 +360,7 @@ private meta def mkFromJsonCmds (declName : Name) : TermElabM (Array Command) :=
   -- Only a recursive type needs the count, and computing the depth to seed it is a traversal of
   -- its own, so a decoder that cannot recurse does not carry one.
   let counted := indVal.isRec
+  let strict := denyUnknownFieldsAttr.hasTag (← getEnv) declName
   let fuel := mkIdent (← mkFreshUserName `count)
   let json := mkIdent (← mkFreshUserName `json)
   let countBinder ← `(bracketedBinderF|($fuel : Nat))
@@ -347,9 +370,9 @@ private meta def mkFromJsonCmds (declName : Name) : TermElabM (Array Command) :=
   let resultType ← mkInductiveApp indVal header.argNames
   let body ← Term.elabBinders binders fun _ => do
     if isStructure (← getEnv) declName then
-      mkFromJsonBodyForStruct declName aux fuel json
+      mkFromJsonBodyForStruct declName strict aux fuel json
     else
-      mkFromJsonBodyForInduct indVal aux fuel json
+      mkFromJsonBodyForInduct indVal strict aux fuel json
   let exhausted := Lean.quote
     s!"a value nested deeper than the derived decoder for {declName} was prepared to go"
   let auxCmd ←

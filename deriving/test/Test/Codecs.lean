@@ -50,6 +50,31 @@ inductive Chain where
   | link (label : String) (next : Option Chain) (branches : List Chain)
 deriving ToJson, FromJson, BEq, Repr
 
+@[json_deny_unknown_fields]
+structure Closed where
+  x : Nat
+  label? : Option String
+deriving ToJson, FromJson, BEq, Repr
+
+@[json_deny_unknown_fields]
+inductive ClosedShape where
+  | rect (width : Nat) (height : Nat)
+  | pair : Nat → Nat → ClosedShape
+deriving ToJson, FromJson, BEq, Repr
+
+/-- The attribute given after the declaration, for a type derived with `deriving instance`. -/
+structure Later where
+  x : Nat
+
+attribute [json_deny_unknown_fields] Later
+deriving instance FromJson for Later
+
+/--
+error: @[json_deny_unknown_fields] applies to a structure or an inductive type, not to Test.Codecs.notAType
+-/
+#guard_msgs in
+@[json_deny_unknown_fields] def notAType : Nat := 0
+
 /--
 error: cannot derive a JSON codec for Test.Codecs.Clash: the fields x and x? would both be written as "x", and an object may not repeat a name
 -/
@@ -146,6 +171,7 @@ private def kindName : DecodeError.Kind → String
   | .missing => "missing"
   | .wrongType _ => "wrongType"
   | .outOfRange _ => "outOfRange"
+  | .unexpected => "unexpected"
   | .custom _ => "custom"
 
 /-- Decoding `text` fails with exactly these problems, each a JSON Pointer and a kind. -/
@@ -183,7 +209,26 @@ def refusal : Array TestCase := #[
   failsWith "an array where an object belongs" Person "[]" [("", "wrongType")],
   failsWith "recursion reports the path through every level" Tree
     "{\"node\":{\"children\":[{\"leaf\":{\"value\":1}},{\"leaf\":{\"value\":true}}]}}"
-    [("/node/children/1/leaf/value", "wrongType")]
+    [("/node/children/1/leaf/value", "wrongType")],
+  failsWith "an unknown field is refused where the type denies them" Closed
+    "{\"x\":1,\"extra\":2}" [("/extra", "unexpected")],
+  failsWith "unknown fields are reported with every other problem, in order" Closed
+    "{\"a\":0,\"x\":\"one\",\"b\":0}" [("/x", "wrongType"), ("/a", "unexpected"), ("/b", "unexpected")],
+  failsWith "an unknown field of a constructor's payload is refused under it" ClosedShape
+    "{\"rect\":{\"width\":1,\"height\":2,\"depth\":3}}" [("/rect/depth", "unexpected")],
+  failsWith "the attribute given after the declaration is honoured" Later
+    "{\"x\":1,\"y\":2}" [("/y", "unexpected")]
+]
+
+def denial : Array TestCase := #[
+  roundTrips "a closed structure round trips" ({ x := 1, label? := some "a" } : Closed),
+  roundTrips "a closed structure round trips without its optional field" ({ x := 1, label? := none } : Closed),
+  roundTrips "a closed type's positional constructor is unaffected" (ClosedShape.pair 1 2),
+  { name := "an open structure still ignores an unknown field"
+    run :=
+      match fromJson? (α := Point) (.obj #[("x", .num 1), ("y", .num 2), ("z", .num 3)]) with
+      | .ok p => if p == { x := 1, y := 2 } then pure () else throw (IO.userError s!"{repr p}")
+      | .error e => throw (IO.userError (toString e)) }
 ]
 
 /-! ## Properties -/
@@ -214,7 +259,7 @@ abbrev treesSurviveTheText : Prop :=
       | .error _ => false) = true
 
 def all : Array TestCase :=
-  encoding ++ decoding ++ refusal ++ #[
+  encoding ++ decoding ++ refusal ++ denial ++ #[
     property "structures round trip" pointsRoundTrip,
     property "trees round trip" treesRoundTrip,
     property "trees survive the text" treesSurviveTheText

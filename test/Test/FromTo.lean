@@ -116,6 +116,10 @@ def helpers : Array TestCase := #[
     (match element? (fromJson? (α := Nat)) #[.num 1, .str "x"] 1 with
      | .error e => e.first.path == [.index 1]
      | .ok _ => false),
+  expect "onlyFields? reports every unknown field, in order"
+    (match onlyFields? #[("a", .null), ("k", .null), ("b", .null)] #["k"] with
+     | .error e => e.issues.toList == [⟨[.field "a"], .unexpected⟩, ⟨[.field "b"], .unexpected⟩]
+     | .ok _ => false),
   expect "toStructured? refuses a scalar"
     ((toStructured? (1 : Nat)).toOption == none),
   expect "toStructured? accepts an array"

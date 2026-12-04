@@ -116,6 +116,28 @@ structure Cell extends Point where
   next? : Option Cell
 deriving ToJson, FromJson, LawfulJson, WireJson, BEq, Repr
 
+structure Base where
+  x : Nat
+deriving BEq, Repr
+
+structure Left extends Base where
+  l : Nat
+deriving BEq, Repr
+
+structure Right extends Base where
+  r? : Option Nat
+deriving BEq, Repr
+
+/-- Diamond inheritance: `x` reaches `Diamond` through both parents, and is one field of it. -/
+@[json_deny_unknown_fields]
+structure Diamond extends Left, Right where
+  d : Nat
+deriving ToJson, FromJson, LawfulJson, WireJson, BEq, Repr
+
+structure DiamondTree extends Left, Right where
+  kids : Array DiamondTree
+deriving ToJson, FromJson, LawfulJson, WireJson
+
 mutual
 inductive Forest where
   | trees (ts : List Grove)
@@ -267,6 +289,8 @@ def encoding : Array TestCase := #[
   encodesTo "inherited fields are written as the structure's own"
     ({ x := 1, y := 2, val := 3, extra? := none, z := 4 } : Point3 Nat)
     "{\"x\":1,\"y\":2,\"val\":3,\"z\":4}",
+  encodesTo "a field inherited twice is written once"
+    ({ x := 1, l := 2, r? := some 3, d := 4 } : Diamond) "{\"x\":1,\"l\":2,\"r\":3,\"d\":4}",
   -- A name ending in `?` is optional: absent from the object rather than present as null.
   encodesTo "an absent optional field is left out"
     { name := "a", tags := #[], nickname? := none, home := { x := 0, y := 0 } : Person }
@@ -329,6 +353,7 @@ def decoding : Array TestCase := #[
   roundTrips "a recursive structure" (branch 8),
   roundTrips "a recursive structure extending another"
     ({ cell 1 with kids := #[cell 3], next? := some (cell 5) } : Cell),
+  roundTrips "a diamond" ({ x := 1, l := 2, r? := none, d := 4 } : Diamond),
   -- Everything above went through the printer and the parser, not just the two codecs.
   { name := "a value survives the text as well as the encoding"
     run :=

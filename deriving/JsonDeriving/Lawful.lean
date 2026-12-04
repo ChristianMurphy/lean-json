@@ -83,8 +83,14 @@ private meta def fieldsOf (indName : Name) : TermElabM (Array Field) := do
     return { access := field, json, optional }
 
 private meta def ctorsOf (indVal : InductiveVal) : TermElabM (Array Ctor) := do
-  let record ←
-    if isStructure (← getEnv) indVal.name then some <$> fieldsOf indVal.name else pure none
+  -- A structure's fields are its flattened ones, those of its parents included, which are what its
+  -- encoder writes and what `validCtor` binds; its constructor takes each parent whole instead.
+  if let (true, [ctorName]) := (isStructure (← getEnv) indVal.name, indVal.ctors) then
+    let fields ← fieldsOf indVal.name
+    let kinds ← fields.mapM fun f => do
+      return kindOf indVal.name (← fieldType indVal.name f.access)
+    let idents ← freshIdents `a fields.size
+    return #[{ name := ctorName, fields := idents, shape := .record fields, kinds }]
   indVal.ctors.toArray.mapM fun ctorName => do
     let ctorInfo ← getConstInfoCtor ctorName
     forallTelescopeReducing ctorInfo.type fun xs _ => do
@@ -96,8 +102,7 @@ private meta def ctorsOf (indVal : InductiveVal) : TermElabM (Array Ctor) := do
       let n := ctorInfo.numFields
       -- The same choice of shape the decoder makes.
       let shape :=
-        if let some fields := record then .record fields
-        else if n == 0 then .nullary
+        if n == 0 then .nullary
         else if names.size == n then .named names
         else if n == 1 then .single
         else .positional
@@ -348,7 +353,12 @@ private meta def validCtor (cls : Name) (V : Ident) (params : Array Ident) (c : 
     | .plain => `($(mkCIdent (cls ++ `Valid)) $a)
     | .self => `($V $a)
     | _ => `(∀ c ∈ $a, $V c)
-  let concl ← `($V (@$(mkCIdent c.name):ident $params* $(c.fields)*))
+  let concl ←
+    match c.shape with
+    | .record fields =>
+      let names := fields.map (mkIdent ·.access)
+      `($V { $[$names:ident := $(c.fields)],* })
+    | _ => `($V (@$(mkCIdent c.name):ident $params* $(c.fields)*))
   let body ← hyps.foldrM (init := concl) fun hyp acc => `($hyp → $acc)
   let type ← if c.fields.isEmpty then pure body else `(∀ {$(c.fields)*}, $body)
   `(Lean.Parser.Command.ctor| | $(mkIdent (Name.mkSimple c.name.getString!)):ident : $type)

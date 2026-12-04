@@ -104,6 +104,18 @@ deriving ToJson, FromJson, LawfulJson, WireJson
 example : LawfulJson (Box (Option Shape)) := inferInstance
 example : WireJson (Array (Box Person)) := inferInstance
 
+/-- Inherited fields are written alongside the structure's own, as if declared in it. -/
+@[json_deny_unknown_fields]
+structure Point3 (α : Type) extends Point, Box α where
+  z : Nat
+deriving ToJson, FromJson, LawfulJson, WireJson
+
+/-- A recursive structure extending another, whose constructor takes the parent whole. -/
+structure Cell extends Point where
+  kids : Array Cell
+  next? : Option Cell
+deriving ToJson, FromJson, LawfulJson, WireJson, BEq, Repr
+
 mutual
 inductive Forest where
   | trees (ts : List Grove)
@@ -252,6 +264,9 @@ private def encodesTo [ToJson α] (name : String) (v : α) (expected : String) :
 def encoding : Array TestCase := #[
   encodesTo "a structure becomes an object of its fields" { x := 1, y := 2 : Point }
     "{\"x\":1,\"y\":2}",
+  encodesTo "inherited fields are written as the structure's own"
+    ({ x := 1, y := 2, val := 3, extra? := none, z := 4 } : Point3 Nat)
+    "{\"x\":1,\"y\":2,\"val\":3,\"z\":4}",
   -- A name ending in `?` is optional: absent from the object rather than present as null.
   encodesTo "an absent optional field is left out"
     { name := "a", tags := #[], nickname? := none, home := { x := 0, y := 0 } : Person }
@@ -286,6 +301,8 @@ private def chain : Nat → Chain
   | 0 => .link "end" none []
   | n + 1 => .link s!"l{n}" (some (chain n)) [.link "side" none []]
 
+private def cell (n : Nat) : Cell := { x := n, y := n + 1, kids := #[], next? := none }
+
 private def branch : Nat → Branch
   | 0 => leafBranch "end"
   | n + 1 =>
@@ -310,6 +327,8 @@ def decoding : Array TestCase := #[
   roundTrips "a tree two hundred deep" (deepTree 200),
   roundTrips "recursion through a list and an option" (chain 20),
   roundTrips "a recursive structure" (branch 8),
+  roundTrips "a recursive structure extending another"
+    ({ cell 1 with kids := #[cell 3], next? := some (cell 5) } : Cell),
   -- Everything above went through the printer and the parser, not just the two codecs.
   { name := "a value survives the text as well as the encoding"
     run :=

@@ -164,15 +164,11 @@ types. Write the instances by hand."
 
 /-- The declared type of a structure field, which says whether the codec has to recurse. -/
 meta def fieldType (indName : Name) (field : Name) : TermElabM Expr := do
-  let some info := getStructureInfo? (← getEnv) indName |
-    throwError "{indName} is not a structure"
-  let some fieldInfo := info.fieldInfo.find? (·.fieldName == field) |
-    throwError "cannot find the field {field} of {indName}"
-  let projInfo ← getConstInfo fieldInfo.projFn
-  forallTelescopeReducing projInfo.type fun xs _ => do
-    let some self := xs.back? | throwError "cannot read the type of {field}"
-    inferType (mkAppN (mkConst fieldInfo.projFn (projInfo.levelParams.map mkLevelParam))
-      (xs.pop.push self))
+  let indVal ← getConstInfoInduct indName
+  forallTelescopeReducing indVal.type fun params _ => do
+    let type := mkAppN (mkConst indName (indVal.levelParams.map mkLevelParam)) params
+    -- A projection rather than the structure's own field list, which leaves out inherited fields.
+    withLocalDeclD `self type fun self => do inferType (← mkProjection self field)
 
 /-! ## Encoding -/
 

@@ -44,6 +44,8 @@ example := @Json.option_some_roundTrip
 example := @Json.prod_roundTrip
 example := @Json.array_roundTrip
 example := @Json.list_roundTrip
+example := @Json.fromJson?_parse_compress
+example := @Json.fromJson?_parse_pretty
 
 example := @Json.Number.eqv_iff_eq
 example := @Json.Number.isLt_iff

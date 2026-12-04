@@ -12,6 +12,7 @@ import Test.Printer
 import Test.FromTo
 import Test.Query
 import Test.DecodeError
+import Test.Lawful
 import Test.Stream
 import Test.Conformance
 import Test.Fuzz

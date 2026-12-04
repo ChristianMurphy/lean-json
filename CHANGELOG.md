@@ -5,7 +5,9 @@
 * Breaking: deriving a codec now refuses a type whose fields would share a JSON name, such as `x` and `x?`, rather than writing an object with a repeated name.
 * Breaking: decoders, accessors and path operations fail with a `DecodeError` listing every problem at its path, in place of a `String`.
 * Breaking: `parseTagged`, `parseCtorFields` and `ctorField?` are replaced by `field?`, `tagOnly?`, `payload?`, `positional?` and `element?`.
+* Breaking: `option_some_roundTrip`, `prod_roundTrip`, `array_roundTrip` and `list_roundTrip` ask only that the values they hold round trip, not every value of the type.
 * `@[json_deny_unknown_fields]` makes a derived decoder refuse a field its type does not have.
+* `LawfulJson` and `WireJson` classes for codec round trips, with instances for the core types and the trip through text for any type that has both.
 * Theorems characterising `maxNumberDigits` exactly: completeness and the round trip hold under the limit for text whose numbers fit it, and nothing accepted breaks it.
 
 ## [0.4.0] - 2026-11-23

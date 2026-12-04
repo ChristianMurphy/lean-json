@@ -407,7 +407,7 @@ whose own values do not round trip, since no value of that type takes part.
 that constructor, so the equation holds by `rfl`. The instances for `α` have to exist for the
 statement to typecheck but are never called.
 -/
-theorem option_none_roundTrip {α : Type} [ToJson α] [FromJson α] :
+theorem option_none_roundTrip {α : Type u} [ToJson α] [FromJson α] :
     (fromJson? (toJson (none : Option α)) : Except DecodeError (Option α)) = .ok none := rfl
 
 /--
@@ -416,20 +416,20 @@ theorem option_none_roundTrip {α : Type} [ToJson α] [FromJson α] :
 `Option (Option α)` is the case that pays for it: `none` and `some none` share an encoding, so
 one of the two has to lose.
 
-`h` says `α` round trips, and is needed because the decoder calls `α`'s own decoder on the
-payload. `hne : toJson a ≠ Json.null` is what keeps the decoder out of its `none` branch;
-without it the claim would be false rather than merely unproved. The conclusion is `.ok (some a)`,
-the constructor as well as the payload coming back.
+`h` says `a` round trips, and is needed because the decoder calls `α`'s own decoder on the
+payload; it is asked of `a` alone, so an element type with values that do not round trip is no
+obstacle for those that do. `hne : toJson a ≠ Json.null` is what keeps the decoder out of its
+`none` branch; without it the claim would be false rather than merely unproved. The conclusion is
+`.ok (some a)`, the constructor as well as the payload coming back.
 -/
-theorem option_some_roundTrip {α : Type} [ToJson α] [FromJson α]
-    (h : ∀ a : α, (fromJson? (toJson a) : Except DecodeError α) = .ok a) (a : α)
-    (hne : toJson a ≠ Json.null) :
+theorem option_some_roundTrip {α : Type u} [ToJson α] [FromJson α] {a : α}
+    (h : (fromJson? (toJson a) : Except DecodeError α) = .ok a) (hne : toJson a ≠ Json.null) :
     (fromJson? (toJson (some a)) : Except DecodeError (Option α)) = .ok (some a) := by
   show optionOf? fromJson? (toJson a) = _
   unfold optionOf?
   split
   · next hnull => exact absurd hnull hne
-  · simp [h a]
+  · simp [h]
     rfl
 
 /--
@@ -437,18 +437,19 @@ A pair encoded and decoded again is the pair it was, when both components round 
 written as a two-element array, so this also says the decoder's shape check accepts what the
 encoder writes, which a disagreement about arity would break.
 
-`ha` and `hb` say each component type round trips, and both are used, the decoder calling each in
-turn, each under its index. The conclusion is `.ok p` for the pair itself, so neither the order of
-the components nor either of them is disturbed; both succeeding, `DecodeError.both` takes the
-branch that pairs them.
+`ha` and `hb` say each component of `p` round trips, and both are used, the decoder calling each
+in turn, each under its index. They are asked of `p`'s components alone, not of every value of
+the component types. The conclusion is `.ok p` for the pair itself, so neither the order of the
+components nor either of them is disturbed; both succeeding, `DecodeError.both` takes the branch
+that pairs them.
 -/
-theorem prod_roundTrip {α β : Type} [ToJson α] [FromJson α] [ToJson β] [FromJson β]
-    (ha : ∀ a : α, (fromJson? (toJson a) : Except DecodeError α) = .ok a)
-    (hb : ∀ b : β, (fromJson? (toJson b) : Except DecodeError β) = .ok b) (p : α × β) :
+theorem prod_roundTrip {α : Type u} {β : Type v} [ToJson α] [FromJson α] [ToJson β] [FromJson β]
+    {p : α × β} (ha : (fromJson? (toJson p.1) : Except DecodeError α) = .ok p.1)
+    (hb : (fromJson? (toJson p.2) : Except DecodeError β) = .ok p.2) :
     (fromJson? (toJson p) : Except DecodeError (α × β)) = .ok p := by
   obtain ⟨a, b⟩ := p
   show prodFromJson? (arr #[toJson a, toJson b]) = _
-  simp [prodFromJson?, ha a, hb b, DecodeError.at?, Except.mapError, DecodeError.both]
+  simp_all [prodFromJson?, DecodeError.at?, Except.mapError, DecodeError.both]
 
 /--
 An array encoded and decoded again is the array it was, when its elements round trip. Encoding
@@ -456,30 +457,31 @@ maps over the elements and decoding maps back, so what has to be shown is that c
 element's result, rather than stopping at the first failure, gives the elements back when none
 fails.
 
-`h` says `α` round trips, and is applied at each element. The conclusion is `.ok a` for the array
-itself, so its length and the order of its elements are part of what is claimed. The empty array
-is covered, and is the case in which `h` is never used. It is `DecodeError.each_map`.
+`h` says every element of `a` round trips, and is applied at each; it says nothing of values the
+array does not hold. The conclusion is `.ok a` for the array itself, so its length and the order
+of its elements are part of what is claimed. The empty array is covered, and is the case in which
+`h` is never used. It is `DecodeError.each_map`.
 -/
-theorem array_roundTrip {α : Type} [ToJson α] [FromJson α]
-    (h : ∀ a : α, (fromJson? (toJson a) : Except DecodeError α) = .ok a) (a : Array α) :
+theorem array_roundTrip {α : Type u} [ToJson α] [FromJson α] {a : Array α}
+    (h : ∀ x ∈ a, (fromJson? (toJson x) : Except DecodeError α) = .ok x) :
     (fromJson? (toJson a) : Except DecodeError (Array α)) = .ok a := by
   show DecodeError.each fromJson? (a.map toJson) = _
-  exact DecodeError.each_map fun x _ => h x
+  exact DecodeError.each_map h
 
 /--
 A list encoded and decoded again is the list it was, when its elements round trip. Lists are
 encoded through arrays, so nothing new is proved here, but this is the form a caller with a `List`
 field actually needs.
 
-`h` says `α` round trips, and the conclusion is `.ok l`. The encoder converts to an array and the
-decoder converts back, so the claim is `array_roundTrip` at `l.toArray`, with `Array.toList`
-undoing the conversion.
+`h` says every element of `l` round trips, and the conclusion is `.ok l`. The encoder converts to
+an array and the decoder converts back, so the claim is `array_roundTrip` at `l.toArray`, whose
+elements are those of `l`, with `Array.toList` undoing the conversion.
 -/
-theorem list_roundTrip {α : Type} [ToJson α] [FromJson α]
-    (h : ∀ a : α, (fromJson? (toJson a) : Except DecodeError α) = .ok a) (l : List α) :
+theorem list_roundTrip {α : Type u} [ToJson α] [FromJson α] {l : List α}
+    (h : ∀ x ∈ l, (fromJson? (toJson x) : Except DecodeError α) = .ok x) :
     (fromJson? (toJson l) : Except DecodeError (List α)) = .ok l := by
   show Array.toList <$> (fromJson? (toJson l.toArray) : Except DecodeError (Array α)) = _
-  rw [array_roundTrip h l.toArray]
+  rw [array_roundTrip (a := l.toArray) fun x hx => h x (by simpa using hx)]
   rfl
 
 end

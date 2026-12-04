@@ -25,6 +25,7 @@ public import Json.Parser.Completeness
 public import Json.Parser.Digits
 public import Json.Printer.Soundness
 public import Json.RoundTrip
+public import Json.Lawful
 public import Json.Stream
 
 /-!

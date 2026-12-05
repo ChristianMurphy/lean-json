@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+* `numbersFit_compress` and `numbersFit_pretty` reduce the digit limit on printed text to `numbersWithin`, a check on the value.
+
 ## [0.5.0] - 2026-12-04
 
 * Breaking: deriving a codec now refuses a type whose fields would share a JSON name, such as `x` and `x?`, rather than writing an object with a repeated name.

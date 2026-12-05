@@ -6,6 +6,7 @@ module
 
 public import Json.Printer
 public import Json.Spec
+public import Json.Spec.Digits
 
 public section
 
@@ -1049,4 +1050,284 @@ about the printer is that no separate check on its output is needed.
 -/
 theorem isValidUTF8_toByteArray (s : String) : s.toByteArray.IsValidUTF8 :=
   String.utf8Encode_toList ▸ ByteArray.isValidUTF8_utf8Encode
+
+/-! ## The digits the printer writes -/
+
+mutual
+
+/--
+Whether every number in a value prints with at most `k` digits in its significand and at most `k`
+in its exponent. It asks of the value what `Spec.NumbersFit` asks of the printed text.
+-/
+def numbersWithin (k : Nat) : Json → Bool
+  | .num n =>
+    decide (Spec.significandDigits (number n).toList ≤ k) &&
+      decide (Spec.exponentDigits (number n).toList ≤ k)
+  | .arr elems => numbersWithinList k elems.toList
+  | .obj fields => numbersWithinFields k fields.toList
+  | _ => true
+
+def numbersWithinList (k : Nat) : List Json → Bool
+  | [] => true
+  | j :: rest => numbersWithin k j && numbersWithinList k rest
+
+def numbersWithinFields (k : Nat) : List (String × Json) → Bool
+  | [] => true
+  | (_, v) :: rest => numbersWithin k v && numbersWithinFields k rest
+
+end
+
+/--
+After the last element of an array or member of an object the printer writes a character at which
+a number must stop. `Spec.FitsTo.num` asks for this of the text after every number, and for the
+last number in a container that text is the closing layout.
+
+`ht` says `t` is one of the two closing brackets. `Spec.Follows` holds of a text whose first
+character, if any, is whitespace, a comma or a closing bracket. The text here is the line break at
+depth `d` and then `t`: in the compact style the break is empty and `t` comes first, in the
+laid-out style a newline does. `r` is arbitrary, since only the first character is examined.
+-/
+private theorem follows_close (st : Style) (d : Nat) (t : Char) (ht : t = ']' ∨ t = '}')
+    (r : List Char) : Spec.Follows ((st.lineBreak d).toList ++ (t :: r)) := by
+  intro c rest h
+  unfold Style.lineBreak at h
+  split at h
+  · simp only [String.toList_empty, List.nil_append, List.cons.injEq] at h
+    rcases ht with rfl | rfl <;> simp [← h.1]
+  · have e : "\n".toList = ['\n'] := rfl
+    simp only [String.toList_append, e, List.cons_append, List.nil_append, List.cons.injEq] at h
+    obtain ⟨rfl, -⟩ := h
+    exact .inl (by decide)
+
+/--
+What the printer writes before an element or member holds no number, so it cannot break the digit
+limit. It is the step that lets the walk along a container pass from one item to the next.
+
+`Spec.FitsTo k a b` says every number in the stretch from `a` down to its suffix `b` has at most
+`k` digits in each part. `st.precedes d first` is nothing for the first item and a comma followed
+by the line break for a later one; the comma is plain and the break is whitespace, by
+`ws_lineBreak`. `x` is whatever follows and is left untouched.
+-/
+private theorem fits_precedes (k : Nat) (st : Style) (d : Nat) (first : Bool) (x : List Char) :
+    Spec.FitsTo k ((st.precedes d first).toList ++ x) x := by
+  unfold Style.precedes
+  split
+  · simpa using Spec.FitsTo.nil
+  · simpa [String.toList_append] using
+      Spec.FitsTo.plain (c := ',') (by decide) (Spec.fitsTo_of_ws (ws_lineBreak st d x))
+
+/--
+The separator between a member's name and its value holds no number, so it cannot break the digit
+limit. Without it the walk along an object would stop at each name.
+
+`Spec.FitsTo k (st.colon.toList ++ x) x` covers exactly the separator and leaves `x`. `st.colon`
+is a colon in the compact style and a colon then a space in the laid-out one, and both characters
+are plain.
+-/
+private theorem fits_colon (k : Nat) (st : Style) (x : List Char) :
+    Spec.FitsTo k (st.colon.toList ++ x) x := by
+  unfold Style.colon
+  split
+  · simpa using Spec.FitsTo.plain (c := ':') (by decide) Spec.FitsTo.nil
+  · simpa using
+      Spec.FitsTo.plain (c := ':') (by decide) (Spec.FitsTo.plain (c := ' ') (by decide) .nil)
+
+/--
+A number that is an array element is followed by a character at which it must stop, whether or not
+more elements come after it. This is the `Spec.Follows` premise `fits_value` needs at each element.
+
+`elemChars st d l false` is the text of the elements after the current one, each preceded by its
+comma. `h` says the text after the array's elements, `r`, already satisfies `Spec.Follows`. If `l`
+is empty the text is `r` and `h` applies; otherwise it begins with a comma, which `Spec.Follows`
+accepts.
+-/
+private theorem follows_elemChars (st : Style) (d : Nat) (l : List Json) {r : List Char}
+    (h : Spec.Follows r) : Spec.Follows (elemChars st d l false ++ r) := by
+  cases l with
+  | nil => simpa [elemChars] using h
+  | cons j rest =>
+    intro c t hc
+    have e : ",".toList = [','] := rfl
+    simp only [elemChars, Style.precedes, Bool.false_eq_true, ↓reduceIte, String.toList_append, e,
+      List.cons_append, List.nil_append, List.append_assoc, List.cons.injEq] at hc
+    exact .inr (.inl hc.1.symm)
+
+/--
+A number that is a member's value is followed by a character at which it must stop, whether or not
+more members come after it. This is the `Spec.Follows` premise `fits_value` needs at each member.
+
+`memberChars st d l false` is the text of the members after the current one, each preceded by its
+comma. `h` says the text after the object's members, `r`, already satisfies `Spec.Follows`. If `l`
+is empty the text is `r` and `h` applies; otherwise it begins with a comma, which `Spec.Follows`
+accepts.
+-/
+private theorem follows_memberChars (st : Style) (d : Nat) (l : List (String × Json))
+    {r : List Char} (h : Spec.Follows r) : Spec.Follows (memberChars st d l false ++ r) := by
+  cases l with
+  | nil => simpa [memberChars] using h
+  | cons p rest =>
+    intro c t hc
+    have e : ",".toList = [','] := rfl
+    simp only [memberChars, Style.precedes, Bool.false_eq_true, ↓reduceIte, String.toList_append, e,
+      List.cons_append, List.nil_append, List.append_assoc, List.cons.injEq] at hc
+    exact .inr (.inl hc.1.symm)
+
+mutual
+
+/--
+Every number in a printed value has as many digits as `numbersWithin` counted for it, in either
+style and at any depth. This is the claim `numbersFit_compress` and `numbersFit_pretty` export,
+stated with trailing text so that it can recurse into containers.
+
+`canonicalNumbers j = true` is needed because the printer writes a number that is not canonical
+in its canonical form, whose digits `numbersWithin` did not count. `numbersWithin k j = true`
+bounds the digits of each number as printed. `Spec.Follows r` says the text after the value begins
+where a number must stop, which matters only when `j` is itself a number. The conclusion
+`Spec.FitsTo k (chars st d j ++ r) r` covers exactly the value's own text. A value with no numbers
+satisfies both hypotheses and the conclusion alike, so neither is vacuous.
+-/
+private theorem fits_value (k : Nat) (st : Style) (d : Nat) :
+    ∀ (j : Json), canonicalNumbers j = true → numbersWithin k j = true →
+      ∀ r, Spec.Follows r → Spec.FitsTo k (chars st d j ++ r) r
+  | .null, _, _, r, _ => by
+    simpa [chars] using Spec.fitsTo_plains (k := k) (pre := "null".toList) (r := r) (by decide)
+  | .bool true, _, _, r, _ => by
+    simpa [chars] using Spec.fitsTo_plains (k := k) (pre := "true".toList) (r := r) (by decide)
+  | .bool false, _, _, r, _ => by
+    simpa [chars] using Spec.fitsTo_plains (k := k) (pre := "false".toList) (r := r) (by decide)
+  | .num n, hc, hw, r, hf => by
+    have hcan : n.Canonical := of_decide_eq_true (by simpa [canonicalNumbers] using hc)
+    have hn := spec_num n r
+    rw [Number.normalize_eq_self hcan] at hn
+    obtain ⟨hs, he⟩ : Spec.significandDigits (number n).toList ≤ k ∧
+        Spec.exponentDigits (number n).toList ≤ k := by
+      simpa [numbersWithin] using hw
+    simpa [chars] using Spec.FitsTo.num hn hf hs he .nil
+  | .str s, _, _, r, _ => by
+    simpa [chars] using Spec.FitsTo.str (k := k) (spec_str s r) .nil
+  | .arr elems, hc, hw, r, hf => by
+    by_cases he : elems.isEmpty
+    · simpa [chars, he] using
+        Spec.fitsTo_plains (k := k) (pre := "[]".toList) (r := r) (by decide)
+    · have hchars : chars st d (.arr elems) =
+          ("[" ++ st.lineBreak (d + 1)).toList ++ elemChars st (d + 1) elems.toList true ++
+            (st.lineBreak d ++ "]").toList := by
+        rw [chars, ite_eq_right he]
+      rw [hchars]
+      have h :=
+        Spec.FitsTo.plain (k := k) (c := '[') (by decide)
+          ((Spec.fitsTo_of_ws (ws_lineBreak st (d + 1) _)).trans
+            ((fits_elements k st (d + 1) elems.toList (by simpa [canonicalNumbers] using hc)
+                  (by simpa [numbersWithin] using hw) true ((st.lineBreak d).toList ++ (']' :: r))
+                  (follows_close st d ']' (.inl rfl) r)).trans
+              ((Spec.fitsTo_of_ws (ws_lineBreak st d (']' :: r))).trans
+                (Spec.FitsTo.plain (c := ']') (by decide) .nil))))
+      simpa [String.toList_append, List.append_assoc] using h
+  | .obj fields, hc, hw, r, hf => by
+    by_cases he : fields.isEmpty
+    · simpa [chars, he] using
+        Spec.fitsTo_plains (k := k) (pre := "{}".toList) (r := r) (by decide)
+    · have hchars : chars st d (.obj fields) =
+          ("{" ++ st.lineBreak (d + 1)).toList ++ memberChars st (d + 1) fields.toList true ++
+            (st.lineBreak d ++ "}").toList := by
+        rw [chars, ite_eq_right he]
+      rw [hchars]
+      have h :=
+        Spec.FitsTo.plain (k := k) (c := '{') (by decide)
+          ((Spec.fitsTo_of_ws (ws_lineBreak st (d + 1) _)).trans
+            ((fits_members k st (d + 1) fields.toList (by simpa [canonicalNumbers] using hc)
+                  (by simpa [numbersWithin] using hw) true ((st.lineBreak d).toList ++ ('}' :: r))
+                  (follows_close st d '}' (.inr rfl) r)).trans
+              ((Spec.fitsTo_of_ws (ws_lineBreak st d ('}' :: r))).trans
+                (Spec.FitsTo.plain (c := '}') (by decide) .nil))))
+      simpa [String.toList_append, List.append_assoc] using h
+
+/--
+Every number in the printed elements of an array is within the limit when each element's numbers
+are. It is the array half of the recursion in `fits_value`.
+
+`canonicalNumbersList l` and `numbersWithinList k l` say of each element what `fits_value` asks of
+one value. `first` says whether a comma precedes the head, and is quantified over because the
+recursive call always passes `false`. `Spec.Follows r` is about the text after the last element;
+`follows_elemChars` supplies it for the earlier ones.
+-/
+private theorem fits_elements (k : Nat) (st : Style) (d : Nat) :
+    ∀ (l : List Json), canonicalNumbersList l = true → numbersWithinList k l = true →
+      ∀ (first : Bool) r, Spec.Follows r → Spec.FitsTo k (elemChars st d l first ++ r) r
+  | [], _, _, _, r, _ => by simpa [elemChars] using Spec.FitsTo.nil
+  | j :: rest, hc, hw, first, r, hf => by
+    obtain ⟨hcj, hcrest⟩ : canonicalNumbers j = true ∧ canonicalNumbersList rest = true := by
+      simpa [canonicalNumbersList, Bool.and_eq_true] using hc
+    obtain ⟨hwj, hwrest⟩ : numbersWithin k j = true ∧ numbersWithinList k rest = true := by
+      simpa [numbersWithinList, Bool.and_eq_true] using hw
+    have h :=
+      (fits_precedes k st d first _).trans
+        ((fits_value k st d j hcj hwj (elemChars st d rest false ++ r)
+              (follows_elemChars st d rest hf)).trans
+          (fits_elements k st d rest hcrest hwrest false r hf))
+    simpa [elemChars, List.append_assoc] using h
+
+/--
+Every number in the printed members of an object is within the limit when each member's value is.
+It is the object half of the recursion in `fits_value`.
+
+`canonicalNumbersFields l` and `numbersWithinFields k l` say of each member's value what
+`fits_value` asks of one value; names are strings and are passed over by `Spec.FitsTo.str`, digits
+inside them included. `first` says whether a comma precedes the head. `Spec.Follows r` is about
+the text after the last member; `follows_memberChars` supplies it for the earlier ones.
+-/
+private theorem fits_members (k : Nat) (st : Style) (d : Nat) :
+    ∀ (l : List (String × Json)), canonicalNumbersFields l = true →
+      numbersWithinFields k l = true →
+      ∀ (first : Bool) r, Spec.Follows r → Spec.FitsTo k (memberChars st d l first ++ r) r
+  | [], _, _, _, r, _ => by simpa [memberChars] using Spec.FitsTo.nil
+  | (key, v) :: rest, hc, hw, first, r, hf => by
+    obtain ⟨hcv, hcrest⟩ : canonicalNumbers v = true ∧ canonicalNumbersFields rest = true := by
+      simpa [canonicalNumbersFields, Bool.and_eq_true] using hc
+    obtain ⟨hwv, hwrest⟩ : numbersWithin k v = true ∧ numbersWithinFields k rest = true := by
+      simpa [numbersWithinFields, Bool.and_eq_true] using hw
+    have h :=
+      (fits_precedes k st d first _).trans
+        (Spec.FitsTo.str (spec_str key _)
+          ((fits_colon k st _).trans
+            ((fits_value k st d v hcv hwv (memberChars st d rest false ++ r)
+                  (follows_memberChars st d rest hf)).trans
+              (fits_members k st d rest hcrest hwrest false r hf))))
+    simpa [memberChars, List.append_assoc] using h
+
+end
+
+/--
+The compact form of a value keeps to a digit limit that each of its numbers keeps to. A caller of
+`fromJson?_parse_compress` under `maxNumberDigits` owes `Spec.NumbersFit` of the printed text, and
+this reduces that to a check on the value, which `decide +kernel` settles for a literal.
+
+`hc : CanonicalNumbers j` is required because the printer writes a number that is not canonical in
+its canonical form, whose digits `numbersWithin` did not count. `hw` says every number in `j`
+prints with at most `k` digits in its significand and in its exponent. The conclusion is the
+premise the parser's completeness theorems take. It is `toList_compress` followed by `fits_value`
+at the compact style with nothing after the value.
+-/
+theorem numbersFit_compress {j : Json} {k : Nat} (hc : CanonicalNumbers j)
+    (hw : numbersWithin k j = true) : Spec.NumbersFit k (compress j).toList := by
+  rw [toList_compress]
+  simpa [Spec.NumbersFit] using
+    fits_value k Style.compact 0 j hc hw [] (fun _ _ h => by cases h)
+
+/--
+The laid-out form of a value keeps to a digit limit that each of its numbers keeps to, so text
+printed for people can be read back under the same limit as the compact form.
+
+`hc` and `hw` are as in the compact case: the numbers are canonical, and each prints with at most
+`k` digits in its significand and in its exponent. `indent` is quantified over, so no particular
+width is relied on, zero included. It is `toList_pretty` followed by `fits_value` at the indented
+style with nothing after the value.
+-/
+theorem numbersFit_pretty {j : Json} {k : Nat} (hc : CanonicalNumbers j)
+    (hw : numbersWithin k j = true) (indent : Nat) :
+    Spec.NumbersFit k (pretty j indent).toList := by
+  rw [toList_pretty]
+  simpa [Spec.NumbersFit] using
+    fits_value k (Style.pretty indent) 0 j hc hw [] (fun _ _ h => by cases h)
+
 end Json.Printer

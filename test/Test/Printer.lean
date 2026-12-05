@@ -157,6 +157,22 @@ abbrev stringRoundTrips : Prop :=
     (let s := String.ofList (ns.map charOf)
      (Json.parse (renderString s)).toOption == some (.str s)) = true
 
+/-! ## Digit limits
+
+`numbersFit_compress` is only useful if its premise is one a caller can discharge and one that can
+fail, so both are shown on a value with numbers at two depths. -/
+
+private def nested : Json :=
+  .obj #[("a", .arr #[.num ⟨12345, 0⟩, .num ⟨-5, 1⟩]), ("b", .num ⟨1, 400⟩)]
+
+example : Spec.NumbersFit 5 (compress nested).toList :=
+  Printer.numbersFit_compress (by decide +kernel) (by decide +kernel)
+
+example : Spec.NumbersFit 5 (pretty nested).toList :=
+  Printer.numbersFit_pretty (by decide +kernel) (by decide +kernel) _
+
+example : Printer.numbersWithin 4 nested = false := by decide +kernel
+
 def all : Array TestCase :=
   numbers ++ escaping ++ layout ++ adversarial ++ #[
     property "the compressed form round trips" compressRoundTrips,
